@@ -1,0 +1,562 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>HELIOS ORBITAL WORKS — Near-Future 3D Spacecraft Designer &amp; Flight Sim</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Orbitron:wght@500;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <script type="module" crossorigin src="/assets/index-67vHpmO6.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-D_fQoFOx.css">
+  </head>
+  <body>
+    <div id="app">
+      <!-- Fullscreen 3D Canvas -->
+      <div id="viewport"></div>
+
+      <!-- Top Navigation Bar -->
+      <header id="topbar">
+        <div class="brand">
+          <div class="brand-logo"></div>
+          <div class="brand-text">
+            <span class="brand-title">HELIOS ORBITAL WORKS</span>
+            <span class="brand-sub">NEAR-FUTURE PROPULSION &amp; DEEP SPACE SIM</span>
+          </div>
+        </div>
+
+        <div class="craft-name-wrap">
+          <input id="craft-name-input" type="text" value="Ares-IV NTR Mars Cruiser" spellcheck="false" />
+          <select id="preset-select" title="Load Preset Spacecraft">
+            <option value="">Load Blueprint…</option>
+            <option value="ares-ntr">Ares-IV — Solid-Core NTR Mars Cruiser</option>
+            <option value="vanguard-aerobrake">Vanguard-VII — Mars Aerocapture Liner (TPS)</option>
+            <option value="hermes-winged">Hermes-X — Winged Aerobraker &amp; Chute Lander</option>
+            <option value="selene-lander">Selene-III — Heavy Surface Lander (Landing Legs)</option>
+            <option value="helios-vasimr">Helios-IX — Megawatt VASIMR Deep-Space Liner</option>
+            <option value="prometheus-gcntr">Prometheus — Gas-Core Lightbulb Torchship</option>
+            <option value="artemis-methalox">Artemis-II — Methalox Cislunar Shuttle</option>
+          </select>
+        </div>
+
+        <div class="mode-actions">
+          <button id="btn-save-craft" class="btn btn-ghost" title="Save craft to browser storage">Save</button>
+          <button id="btn-save-code" class="btn btn-ghost" title="Export or import a shareable Craft Save Code">Save Code</button>
+          <button id="btn-clear-craft" class="btn btn-ghost btn-danger-hover" title="Start new empty spacecraft">New</button>
+          <div class="divider-v"></div>
+          <button id="btn-toggle-mode" class="btn btn-primary btn-launch">
+            <span class="launch-dot"></span>
+            <span id="btn-toggle-mode-label">LAUNCH TO ORBIT</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- ===================== VAB / ASSEMBLY BAY UI ===================== -->
+      <div id="vab-ui">
+        <!-- Left Panel: Part Catalog -->
+        <aside id="parts-panel" class="panel">
+          <div class="panel-header">
+            <span class="panel-title">SPACECRAFT PARTS</span>
+            <div class="symmetry-control" title="Radial attachment symmetry">
+              <span class="sym-label">SYM</span>
+              <button class="sym-btn" data-sym="1">1×</button>
+              <button class="sym-btn active" data-sym="2">2×</button>
+              <button class="sym-btn" data-sym="3">3×</button>
+              <button class="sym-btn" data-sym="4">4×</button>
+            </div>
+          </div>
+
+          <div id="category-tabs" class="category-tabs">
+            <button class="cat-tab active" data-cat="all">All</button>
+            <button class="cat-tab" data-cat="habitation">Crew</button>
+            <button class="cat-tab" data-cat="engines">Engines</button>
+            <button class="cat-tab" data-cat="tanks">Tanks</button>
+            <button class="cat-tab" data-cat="power">Power</button>
+            <button class="cat-tab" data-cat="thermal">Radiators</button>
+            <button class="cat-tab" data-cat="shielding">Aero &amp; Struct</button>
+          </div>
+
+          <div id="parts-list" class="parts-list"></div>
+
+          <div class="panel-footer vab-tips">
+            <div><kbd>Click</kbd> part → green/cyan node (stack/sideways) or hull (radial)</div>
+            <div><kbd>WASDQE</kbd> 90° place rotate · <kbd>1</kbd>/<kbd>2</kbd>/<kbd>3</kbd> Gizmos (<kbd>Shift</kbd> 5° snap)</div>
+            <div><kbd>Left-Drag</kbd> pan · <kbd>Right-Drag</kbd> rotate · <kbd>Scroll</kbd> zoom · <kbd>U</kbd> UI</div>
+          </div>
+        </aside>
+
+        <!-- Center Top Floating Toolbar -->
+        <div id="vab-toolbar" class="floating-toolbar">
+          <div class="gizmo-group" title="Part Transform Gizmos (Keys 1 / 2 / 3 · Hold Shift for 5° Rotate Snap)">
+            <button class="tool-btn gizmo-btn active" data-gizmo="select" title="Select Part (1)">
+              <span>↖</span> Select
+            </button>
+            <button class="tool-btn gizmo-btn" data-gizmo="translate" title="Offset / Move Gizmo (2)">
+              <span>✥</span> Offset
+            </button>
+            <button class="tool-btn gizmo-btn" data-gizmo="rotate" title="Rotate Gizmo (3 · Hold Shift for 5° Snap)">
+              <span>↻</span> Rotate
+            </button>
+            <span id="gizmo-snap-badge" class="status-badge badge-cyan hidden">SNAP 5°</span>
+          </div>
+          <div class="divider-v"></div>
+          <button id="btn-cutaway" class="tool-btn" title="Toggle Habitat Interior Multi-Floor Cutaway">
+            <span>◧</span> Hab Cutaway
+          </button>
+          <button id="btn-rad-overlay" class="tool-btn" title="Visualize Nuclear Radiation Field &amp; Shadow Cone">
+            <span>☢</span> Radiation Cone
+          </button>
+          <button id="btn-com-overlay" class="tool-btn" title="Show Center of Mass (Yellow), Center of Pressure (Blue) &amp; Thrust Vector">
+            <span>⊕</span> CoM / CoP
+          </button>
+          <button id="btn-recenter" class="tool-btn" title="Reset Camera Framing">
+            <span>⌖</span> Frame Ship
+          </button>
+          <div class="divider-v"></div>
+          <div class="vab-env-selector" title="Preview Power &amp; Radiation at Target Destination">
+            <label for="vab-dest-select">TEST ENV:</label>
+            <select id="vab-dest-select">
+              <option value="leo">Low Earth Orbit (1.0 AU · Van Allen Edge)</option>
+              <option value="lunar">Cislunar Space (1.0 AU · Deep GCR)</option>
+              <option value="mars">Mars Orbit (1.52 AU · 43% Solar)</option>
+              <option value="jupiter">Jupiter Space (5.2 AU · 3.7% Solar)</option>
+              <option value="spe">Solar Particle Storm (SPE Alert!)</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- CoM / CoP Balance Legend Pill (shown when CoM / CoP overlay is active) -->
+        <div id="vab-com-cop-legend" class="com-cop-legend hidden">
+          <span class="legend-item"><span class="legend-dot dot-com"></span>CoM <strong id="vab-com-y">0.0m</strong></span>
+          <span class="legend-item"><span class="legend-dot dot-cop"></span>CoP <strong id="vab-cop-y">0.0m</strong></span>
+          <span class="legend-sep">|</span>
+          <span id="vab-aero-margin" class="legend-margin">STABLE (+0.0m)</span>
+        </div>
+
+        <!-- Placement Banner (shown while placing a part) -->
+        <div id="placement-banner" class="placement-banner hidden">
+          <span id="placement-banner-text">Placing part… Click a green attachment node or radial hull surface</span>
+          <button id="btn-cancel-place" class="btn btn-sm btn-ghost">Cancel (Esc)</button>
+        </div>
+
+        <!-- Right Panel: Inspector & Engineering Telemetry -->
+        <aside id="inspector-panel" class="panel">
+          <!-- Selected Part Inspector (Dynamic — shows Custom Habitat sliders when a Hab is selected!) -->
+          <section id="selected-part-section" class="inspector-section hidden">
+            <div class="panel-header">
+              <span class="panel-title" id="sel-part-title">SELECTED MODULE</span>
+              <div class="sel-actions">
+                <button id="btn-move-up" class="icon-btn" title="Move Up Stack">↑</button>
+                <button id="btn-move-down" class="icon-btn" title="Move Down Stack">↓</button>
+                <button id="btn-delete-part" class="icon-btn icon-btn-danger" title="Remove Part (Del)">✕</button>
+              </div>
+            </div>
+            <div id="sel-part-body" class="sel-part-body"></div>
+          </section>
+
+          <!-- Vessel Engineering Analysis -->
+          <section class="inspector-section">
+            <div class="panel-header">
+              <span class="panel-title">VESSEL ENGINEERING ANALYSIS</span>
+              <span id="eng-status-badge" class="status-badge badge-ok">NOMINAL</span>
+            </div>
+
+            <div class="metrics-grid">
+              <div class="metric-card">
+                <span class="metric-label">TOTAL DELTA-V</span>
+                <span id="stat-dv" class="metric-value accent-cyan">0 m/s</span>
+                <span id="stat-dv-sub" class="metric-sub">Isp avg: —</span>
+              </div>
+              <div class="metric-card">
+                <span class="metric-label">WET / DRY MASS</span>
+                <span id="stat-mass" class="metric-value">0.0 t</span>
+                <span id="stat-mass-sub" class="metric-sub">Prop: 0.0 t</span>
+              </div>
+              <div class="metric-card">
+                <span class="metric-label">THRUST / ACCEL</span>
+                <span id="stat-thrust" class="metric-value">0 kN</span>
+                <span id="stat-accel" class="metric-sub">0.000 g</span>
+              </div>
+              <div class="metric-card">
+                <span class="metric-label">CREW &amp; HAB VOL</span>
+                <span id="stat-crew" class="metric-value">0 Crew</span>
+                <span id="stat-hab-vol" class="metric-sub">0 m³ · 0 floors</span>
+              </div>
+            </div>
+
+            <!-- Power Balance Bar -->
+            <div class="subsystem-card">
+              <div class="sub-header">
+                <span class="sub-title">⚡ ELECTRICAL POWER</span>
+                <span id="stat-power-summary" class="sub-value">0 / 0 kW</span>
+              </div>
+              <div class="progress-track">
+                <div id="bar-power" class="progress-fill fill-cyan" style="width: 0%"></div>
+              </div>
+              <div id="stat-power-detail" class="sub-detail">Gen: 0 kW · Peak Load: 0 kW</div>
+            </div>
+
+            <!-- Thermal Balance Bar -->
+            <div class="subsystem-card">
+              <div class="sub-header">
+                <span class="sub-title">🔥 THERMAL REJECTION</span>
+                <span id="stat-thermal-summary" class="sub-value">0 / 0 kW</span>
+              </div>
+              <div class="progress-track">
+                <div id="bar-thermal" class="progress-fill fill-amber" style="width: 0%"></div>
+              </div>
+              <div id="stat-thermal-detail" class="sub-detail">Heat Load: 0 kW · Radiator Cap: 0 kW · Eq: 290 K</div>
+            </div>
+
+            <!-- Radiation Safety Bar -->
+            <div class="subsystem-card">
+              <div class="sub-header">
+                <span class="sub-title">☢ CREW RADIATION DOSE</span>
+                <span id="stat-rad-summary" class="sub-value">0.00 mSv/day</span>
+              </div>
+              <div class="progress-track">
+                <div id="bar-rad" class="progress-fill fill-green" style="width: 0%"></div>
+              </div>
+              <div id="stat-rad-detail" class="sub-detail">Ambient: 0.00 · Nuclear: 0.00 mSv/day</div>
+            </div>
+
+            <!-- Warnings & Advisories -->
+            <div id="engineering-warnings" class="warnings-list"></div>
+          </section>
+
+          <!-- Parts Manifest -->
+          <section class="inspector-section manifest-section">
+            <div class="panel-header">
+              <span class="panel-title">ASSEMBLY MANIFEST</span>
+              <span id="manifest-count" class="manifest-count">0 parts</span>
+            </div>
+            <div id="parts-manifest" class="parts-manifest"></div>
+          </section>
+        </aside>
+      </div>
+
+      <!-- ===================== ORBIT & DEEP SPACE FLIGHT UI ===================== -->
+      <div id="flight-ui" class="hidden">
+        <!-- Floating 3D-Projected True-Scale Celestial Body Labels -->
+        <div id="planet-labels-layer" class="planet-labels-layer"></div>
+
+        <!-- Top-Left Orbital Telemetry -->
+        <aside class="panel flight-panel flight-left">
+          <div class="panel-header">
+            <span class="panel-title">ORBITAL TELEMETRY</span>
+            <span id="flt-soi-badge" class="status-badge badge-cyan">EARTH ORBIT</span>
+          </div>
+
+          <div class="telemetry-rows">
+            <div class="tel-row"><span>ALTITUDE (ASL)</span><strong id="flt-alt">400.0 km</strong></div>
+            <div class="tel-row"><span>RADAR ALT (AGL)</span><strong id="flt-radar-alt" class="accent-green">400.0 km</strong></div>
+            <div class="tel-row"><span>SURFACE TERRAIN</span><strong id="flt-terrain-lod">ORBITAL GLOBE</strong></div>
+            <div class="tel-row"><span id="flt-vel-label">ORBITAL VEL</span><strong id="flt-vel">7,672 m/s</strong></div>
+            <div class="tel-row"><span>APOAPSIS</span><strong id="flt-ap">400.0 km</strong></div>
+            <div class="tel-row"><span>PERIAPSIS</span><strong id="flt-pe">400.0 km</strong></div>
+            <div class="tel-row"><span>ECCENTRICITY</span><strong id="flt-ecc">0.000</strong></div>
+            <div class="tel-row"><span>ORBITAL PERIOD</span><strong id="flt-period">92.6 min</strong></div>
+            <div class="tel-row"><span>HELIOCENTRIC DIST</span><strong id="flt-au">1.000 AU</strong></div>
+            <div class="tel-row"><span>REM. DELTA-V</span><strong id="flt-dv" class="accent-cyan">0 m/s</strong></div>
+            <div class="tel-row"><span>ACTIVE ISP</span><strong id="flt-isp" class="accent-green">—</strong></div>
+          </div>
+
+          <div class="flight-divider"></div>
+
+          <div class="panel-subtitle">QUICK ORBIT &amp; AEROBRAKE INSERTION</div>
+          <div class="orbit-preset-grid">
+            <button class="btn btn-sm btn-ghost orbit-preset-btn" data-orbit="leo">LEO 450 km</button>
+            <button class="btn btn-sm btn-amber orbit-preset-btn" data-orbit="earth-aerobrake">Earth Aerobrake</button>
+            <button class="btn btn-sm btn-amber orbit-preset-btn" data-orbit="earth-descent">Earth Descent 3 km</button>
+            <button class="btn btn-sm btn-ghost orbit-preset-btn" data-orbit="mars">Mars Orbit</button>
+            <button class="btn btn-sm btn-amber orbit-preset-btn" data-orbit="mars-aerocapture">Mars Aerocapture</button>
+            <button class="btn btn-sm btn-amber orbit-preset-btn" data-orbit="mars-descent">Mars Descent 3 km</button>
+            <button class="btn btn-sm btn-ghost orbit-preset-btn" data-orbit="lunar">Lunar Orbit</button>
+            <button class="btn btn-sm btn-ghost orbit-preset-btn" data-orbit="lunar-skim">Lunar Skim 3 km</button>
+            <button class="btn btn-sm btn-amber orbit-preset-btn" data-orbit="lunar-landing">Lunar Descent 1 km</button>
+            <button class="btn btn-sm btn-ghost orbit-preset-btn" data-orbit="geo">HEO / Van Allen</button>
+            <button class="btn btn-sm btn-ghost orbit-preset-btn" data-orbit="deep">Deep Space 1.2 AU</button>
+            <button class="btn btn-sm btn-ghost orbit-preset-btn" data-orbit="jupiter">Jupiter Orbit</button>
+          </div>
+
+          <div class="flight-divider"></div>
+
+          <div class="panel-subtitle">NAV &amp; CAMERA</div>
+          <div class="cam-mode-block">
+            <div class="cam-mode-header">
+              <span>CAMERA MODE (V)</span>
+              <strong id="flt-cam-effective" class="accent-cyan">AUTO · FREE</strong>
+            </div>
+            <div class="cam-mode-grid">
+              <button class="cam-mode-btn active" data-cam="auto" title="Auto: Horizon-aligned Free near planets, Orbital in deep space (V)">AUTO</button>
+              <button class="cam-mode-btn" data-cam="free" title="Free Cam: Horizon-aligned to local planetary vertical (V)">FREE</button>
+              <button class="cam-mode-btn" data-cam="orbital" title="Orbital Cam: Inertial orbital-plane reference frame (V)">ORBITAL</button>
+              <button class="cam-mode-btn" data-cam="locked" title="Locked Cam: Fixed to spacecraft hull orientation (V)">LOCKED</button>
+            </div>
+          </div>
+          <div class="flight-toggles">
+            <button id="btn-flt-map" class="btn btn-sm btn-ghost">Solar Map View (M)</button>
+            <button id="btn-flt-cutaway" class="btn btn-sm btn-ghost">Hab Cutaway</button>
+            <button id="btn-flt-spe" class="btn btn-sm btn-ghost">Trigger Solar Storm</button>
+            <button id="btn-flt-gear" class="btn btn-sm btn-ghost hidden" title="Deploy or stow telescoping landing legs (G)">Gear: Stowed (G)</button>
+            <button id="btn-flt-chutes" class="btn btn-sm btn-ghost hidden" title="Arm, deploy, or cut radial aerobraking parachutes (P)">Chutes: Stowed (P)</button>
+            <button id="btn-flt-aero-overlay" class="btn btn-sm btn-ghost" title="Toggle 3D aerodynamic Drag (Red), Lift (Cyan) &amp; Net Force (Yellow) arrows (/)">Aero Forces (/)</button>
+            <button id="btn-flt-solar-feather" class="btn btn-sm btn-ghost hidden" title="Toggle Solar Panels between Sun-Tracking and Edge-On Aerobraking Feather">Solar: Sun-Track</button>
+          </div>
+        </aside>
+
+        <!-- Top-Right Live Spacecraft Systems -->
+        <aside class="panel flight-panel flight-right">
+          <div class="panel-header">
+            <span class="panel-title">SPACECRAFT SYSTEMS</span>
+            <span id="flt-sys-status" class="status-badge badge-ok">NOMINAL</span>
+          </div>
+
+          <!-- Propellants -->
+          <div id="flt-propellants" class="prop-bars"></div>
+
+          <div class="flight-divider"></div>
+
+          <!-- Electrical Power -->
+          <div class="subsystem-card compact">
+            <div class="sub-header">
+              <span class="sub-title">⚡ POWER &amp; BATTERY</span>
+              <span id="flt-power-text" class="sub-value">0 / 0 kW</span>
+            </div>
+            <div class="progress-track">
+              <div id="flt-bar-battery" class="progress-fill fill-cyan" style="width: 100%"></div>
+            </div>
+            <div id="flt-power-detail" class="sub-detail">Battery: 100% · Solar flux: 100%</div>
+          </div>
+
+          <!-- Thermal Loop -->
+          <div class="subsystem-card compact">
+            <div class="sub-header">
+              <span class="sub-title">🔥 CORE &amp; RADIATORS</span>
+              <span id="flt-temp-text" class="sub-value">310 K</span>
+            </div>
+            <div class="progress-track">
+              <div id="flt-bar-temp" class="progress-fill fill-amber" style="width: 15%"></div>
+            </div>
+            <div id="flt-temp-detail" class="sub-detail">Heat In: 0 kW · Radiating: 0 kW</div>
+          </div>
+
+          <!-- Aerobraking & Entry Heating TPS -->
+          <div id="flt-aero-card" class="subsystem-card compact aero-card">
+            <div class="sub-header">
+              <span class="sub-title">☄ AEROBRAKE &amp; SKIN TPS</span>
+              <span id="flt-skin-temp" class="sub-value">285 K</span>
+            </div>
+            <div class="progress-track">
+              <div id="flt-bar-skin" class="progress-fill fill-green" style="width: 5%"></div>
+            </div>
+            <div id="flt-aero-detail" class="sub-detail">Vacuum · TPS Limit: 1,750 K</div>
+            <div id="flt-aero-stats" class="aero-mini-grid hidden">
+              <span>Mach <strong id="flt-mach">0.0</strong></span>
+              <span>Dyn q <strong id="flt-dynq">0.0 kPa</strong></span>
+              <span>Drag <strong id="flt-dragg">0.00 g</strong></span>
+              <span>Flux <strong id="flt-qflux">0 kW/m²</strong></span>
+              <span>Torque <strong id="flt-torque">0 kN·m</strong></span>
+              <span>Hot <strong id="flt-hotpart">Hull</strong></span>
+            </div>
+          </div>
+
+          <!-- Radiation & Crew Health -->
+          <div class="subsystem-card compact">
+            <div class="sub-header">
+              <span class="sub-title">☢ RADIATION &amp; CREW</span>
+              <span id="flt-rad-rate" class="sub-value">0.42 mSv/d</span>
+            </div>
+            <div class="progress-track">
+              <div id="flt-bar-dose" class="progress-fill fill-green" style="width: 1%"></div>
+            </div>
+            <div id="flt-rad-detail" class="sub-detail">Total Dose: 0.0 mSv / 500 mSv Career Limit</div>
+          </div>
+
+          <!-- Reactor Toggle if present -->
+          <div id="flt-reactor-controls" class="reactor-controls hidden">
+            <label class="toggle-row">
+              <span>Nuclear Reactor Online</span>
+              <input id="chk-reactor-active" type="checkbox" checked />
+            </label>
+          </div>
+
+          <!-- Live VASIMR Gear Slider if VASIMR present -->
+          <div id="flt-vasimr-controls" class="vasimr-controls hidden">
+            <div class="sub-header">
+              <span class="sub-title">VASIMR ISP TUNING</span>
+              <span id="flt-vasimr-readout" class="sub-value">6,500 s</span>
+            </div>
+            <input id="flt-vasimr-slider" type="range" min="0" max="1" step="0.02" value="0.5" />
+            <div class="range-labels">
+              <span>High Thrust (3000s)</span>
+              <span>High Isp (11500s)</span>
+            </div>
+          </div>
+
+          <div id="flt-alerts" class="warnings-list"></div>
+        </aside>
+
+        <!-- Bottom Flight Control Deck -->
+        <div class="panel flight-bottom">
+          <!-- Throttle -->
+          <div class="control-block throttle-block">
+            <div class="ctrl-header">
+              <span>THROTTLE</span>
+              <strong id="flt-throttle-val" class="accent-amber">0%</strong>
+            </div>
+            <input id="flt-throttle-slider" type="range" min="0" max="100" step="1" value="0" />
+            <div class="ctrl-btn-row">
+              <button id="btn-thr-zero" class="btn btn-xs btn-ghost">CUT (X)</button>
+              <button id="btn-thr-full" class="btn btn-xs btn-amber">MAX (Z)</button>
+            </div>
+          </div>
+
+          <!-- Attitude / SAS Autopilot -->
+          <div class="control-block sas-block">
+            <div class="ctrl-header">
+              <span>ATTITUDE GUIDANCE (SAS)</span>
+              <span id="flt-att-mode" class="accent-cyan">PROGRADE</span>
+            </div>
+            <div class="sas-grid">
+              <button class="sas-btn active" data-sas="prograde" title="Point along orbital velocity">PROGRADE</button>
+              <button class="sas-btn" data-sas="retrograde" title="Point opposite orbital velocity">RETRO</button>
+              <button class="sas-btn" data-sas="normal" title="Change inclination (+Normal)">NORMAL</button>
+              <button class="sas-btn" data-sas="antinormal" title="Change inclination (-Normal)">ANTI-NRM</button>
+              <button class="sas-btn" data-sas="radialOut" title="Point away from body">RAD OUT</button>
+              <button class="sas-btn" data-sas="manual" title="Manual WASD / QE RCS control">MANUAL</button>
+            </div>
+          </div>
+
+          <!-- Interactive 3D KSP-Style Attitude & Orbital Navball -->
+          <div class="control-block navball-block" title="3D Artificial Horizon & Orbital Markers (Green: Pro/Retro · Magenta: Normal · Cyan: Radial)">
+            <button
+              id="btn-navball-vel-mode"
+              type="button"
+              class="navball-top-pill navball-vel-btn"
+              title="Click to switch between Orbital (ORB) and Surface (SRF) velocity readout"
+            >
+              <span id="navball-vel-tag" class="navball-tag">ORB</span>
+              <strong id="navball-speed">7.64 km/s</strong>
+            </button>
+            <canvas id="flight-navball" class="navball-canvas"></canvas>
+            <div class="navball-bottom-pill">
+              <span>HDG <strong id="navball-hdg">090°</strong></span>
+              <span>PIT <strong id="navball-pit">+00°</strong></span>
+            </div>
+          </div>
+
+          <!-- Time Warp -->
+          <div class="control-block warp-block">
+            <div class="ctrl-header">
+              <span>TIME WARP</span>
+              <strong id="flt-warp-val" class="accent-cyan">1×</strong>
+            </div>
+            <div class="warp-buttons">
+              <button class="warp-btn active" data-warp="1">1×</button>
+              <button class="warp-btn" data-warp="10">10×</button>
+              <button class="warp-btn" data-warp="100">100×</button>
+              <button class="warp-btn" data-warp="1000">1k×</button>
+              <button class="warp-btn" data-warp="10000">10k×</button>
+              <button class="warp-btn" data-warp="100000">100k×</button>
+            </div>
+            <div class="met-readout">MET: <span id="flt-met">T+ 00d 00:00:00</span></div>
+          </div>
+
+          <!-- Engine Groups -->
+          <div class="control-block engines-block">
+            <div class="ctrl-header">
+              <span>ACTIVE PROPULSION</span>
+              <span id="flt-thrust-now">0.0 kN</span>
+            </div>
+            <div id="flt-engine-toggles" class="engine-toggles"></div>
+          </div>
+        </div>
+        <!-- Planetary Impact / Mission Loss Overlay -->
+        <div id="impact-overlay" class="impact-overlay hidden">
+          <div class="impact-modal panel">
+            <div class="impact-header">
+              <span class="impact-badge">LOSS OF VEHICLE</span>
+              <h2 id="imp-title">SURFACE IMPACT</h2>
+            </div>
+            <p id="imp-summary" class="impact-summary"></p>
+            <div class="impact-stats-grid">
+              <div class="hab-stat"><span>SPEED AT LOSS</span><strong id="imp-speed">0 km/s</strong></div>
+              <div class="hab-stat"><span>ALTITUDE</span><strong id="imp-alt">0 km</strong></div>
+              <div class="hab-stat"><span>PEAK SKIN TEMP</span><strong id="imp-temp">0 K</strong></div>
+              <div class="hab-stat"><span>PEAK HEAT FLUX</span><strong id="imp-flux">0 kW/m²</strong></div>
+              <div class="hab-stat"><span>PEAK DRAG LOAD</span><strong id="imp-g">0.0 g</strong></div>
+              <div class="hab-stat"><span>KINETIC ENERGY</span><strong id="imp-ke">0 GJ</strong></div>
+            </div>
+            <div class="impact-actions">
+              <button id="btn-imp-retry" class="btn btn-primary">Retry Pass</button>
+              <button id="btn-imp-leo" class="btn btn-ghost">Revert to LEO</button>
+              <button id="btn-imp-vab" class="btn btn-amber">Redesign in VAB</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Craft Save Code Export / Import Modal -->
+      <div id="save-code-overlay" class="save-code-overlay hidden">
+        <div class="save-code-modal panel">
+          <div class="save-code-header">
+            <div>
+              <span class="status-badge badge-cyan">CRAFT SAVE CODE</span>
+              <h2>EXPORT &amp; IMPORT SPACECRAFT</h2>
+            </div>
+            <button id="btn-close-save-code" class="btn btn-ghost btn-xs" title="Close (Esc)">✕</button>
+          </div>
+
+          <div class="save-code-section">
+            <div class="save-code-label-row">
+              <span class="panel-subtitle">EXPORT CURRENT CRAFT CODE</span>
+              <span id="save-code-export-meta" class="save-code-meta">0 parts · 0 chars</span>
+            </div>
+            <textarea
+              id="save-code-export-text"
+              class="save-code-textarea"
+              readonly
+              spellcheck="false"
+              rows="4"
+            ></textarea>
+            <div class="save-code-actions">
+              <button id="btn-copy-save-code" class="btn btn-primary">Copy Save Code</button>
+              <button id="btn-download-json" class="btn btn-ghost">Download .json</button>
+            </div>
+          </div>
+
+          <div class="flight-divider" style="margin: 2px 0"></div>
+
+          <div class="save-code-section">
+            <div class="save-code-label-row">
+              <span class="panel-subtitle">IMPORT CRAFT FROM SAVE CODE OR JSON</span>
+              <button id="btn-clear-import-code" class="btn btn-xs btn-ghost">Clear</button>
+            </div>
+            <textarea
+              id="save-code-import-text"
+              class="save-code-textarea"
+              spellcheck="false"
+              rows="4"
+              placeholder="Paste a HOW1:... save code or exported JSON craft blueprint here…"
+            ></textarea>
+            <div id="save-code-import-status" class="save-code-status">
+              Paste a save code above to validate and import.
+            </div>
+            <div class="save-code-actions">
+              <button id="btn-import-save-code" class="btn btn-amber" disabled>Import Craft</button>
+              <button id="btn-paste-save-code" class="btn btn-ghost">Paste Clipboard</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Toast Notifications -->
+      <div id="toast-container"></div>
+    </div>
+
+  </body>
+</html>

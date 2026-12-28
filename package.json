@@ -1,0 +1,20 @@
+{
+  "name": "helios-orbital-works",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Realistic near-future 3D spacecraft designer and orbital/deep-space flight simulator built with Three.js",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "three": "^0.172.0"
+  },
+  "devDependencies": {
+    "@types/three": "^0.172.0",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.11"
+  }
+}
