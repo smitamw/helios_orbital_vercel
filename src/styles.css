@@ -57,6 +57,7 @@ body,
 #app.ui-hidden #topbar,
 #app.ui-hidden #vab-ui,
 #app.ui-hidden #flight-ui,
+#app.ui-hidden #tutorial-card,
 #app.ui-hidden #toast-container {
   opacity: 0 !important;
   pointer-events: none !important;
@@ -388,15 +389,28 @@ body,
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: 10px;
-  padding: 2px 6px;
+  padding: 2px 5px;
   border-radius: 4px;
   cursor: pointer;
+  transition: all 0.12s ease;
+}
+
+.sym-btn:hover {
+  color: #fff;
+  border-color: rgba(56, 214, 255, 0.5);
 }
 
 .sym-btn.active {
   background: var(--cyan-dim);
   border-color: var(--cyan);
   color: #fff;
+}
+
+.sym-mirror-btn.active {
+  background: rgba(50, 232, 138, 0.18);
+  border-color: var(--green);
+  color: #9bfcd0;
+  box-shadow: 0 0 8px rgba(50, 232, 138, 0.3);
 }
 
 /* Category Tabs */
@@ -552,6 +566,32 @@ body,
   display: flex;
   flex-direction: column;
   gap: 3px;
+}
+
+.vab-tips-actions {
+  margin-top: 5px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(94, 168, 255, 0.12);
+  display: flex;
+}
+
+.btn-tutorial {
+  width: 100%;
+  background: rgba(56, 214, 255, 0.1);
+  border-color: rgba(56, 214, 255, 0.36);
+  color: #b8eeff;
+  font-family: var(--font-display);
+  font-size: 10.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  padding: 6px 10px;
+}
+
+.btn-tutorial:hover {
+  background: rgba(56, 214, 255, 0.22);
+  border-color: var(--cyan);
+  color: #fff;
+  box-shadow: 0 0 14px rgba(56, 214, 255, 0.28);
 }
 
 kbd {
@@ -1212,16 +1252,155 @@ input[type='range']::-webkit-slider-thumb {
   width: 158px;
 }
 
-.sas-block {
-  width: 248px;
+/* 3D KSP-Style Navball + Left 7-Icon SAS Cluster */
+.navball-sas-block {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding-right: 14px;
+  position: relative;
 }
 
-/* 3D KSP-Style Navball Instrument */
-.navball-block {
+.sas-nav-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 76px;
+  margin-top: -42px;
+  padding: 5px;
+  border-radius: 8px;
+  background: rgba(8, 14, 24, 0.9);
+  border: 1px solid rgba(114, 178, 255, 0.28);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.55);
+  transition: border-color 0.15s ease, opacity 0.15s ease;
+}
+
+.sas-nav-panel.sas-off {
+  border-color: rgba(114, 150, 200, 0.16);
+}
+
+.sas-toggle-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 100%;
+  padding: 4px 5px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-secondary);
+  font-family: var(--font-display);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.sas-toggle-btn:hover {
+  border-color: var(--cyan);
+  color: #fff;
+}
+
+.sas-toggle-btn.active {
+  background: rgba(50, 232, 138, 0.18);
+  border-color: var(--green);
+  color: #e6fff2;
+  box-shadow: 0 0 12px rgba(50, 232, 138, 0.28);
+}
+
+.sas-led {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #4b5c74;
+  transition: background 0.14s ease, box-shadow 0.14s ease;
+}
+
+.sas-toggle-btn.active .sas-led {
+  background: var(--green);
+  box-shadow: 0 0 7px var(--green);
+}
+
+.sas-icon-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 3px;
+}
+
+.sas-icon-btn {
+  height: 27px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  background: rgba(14, 22, 38, 0.85);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  cursor: pointer;
+  padding: 2px;
+  transition: all 0.12s ease;
+}
+
+.sas-icon-btn svg {
+  width: 18px;
+  height: 18px;
+  display: block;
+}
+
+.sas-icon-btn.sas-span-2 {
+  grid-column: span 2;
+  height: 24px;
+}
+
+.sas-hold-lbl {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+}
+
+.sas-color-stability {
+  color: rgba(255, 184, 64, 0.72);
+}
+.sas-color-prograde {
+  color: rgba(50, 232, 138, 0.75);
+}
+.sas-color-normal {
+  color: rgba(232, 86, 255, 0.75);
+}
+.sas-color-radial {
+  color: rgba(56, 214, 255, 0.75);
+}
+
+.sas-nav-panel.sas-off .sas-icon-btn {
+  opacity: 0.4;
+}
+
+.sas-nav-panel.sas-off .sas-icon-btn:hover {
+  opacity: 0.9;
+}
+
+.sas-icon-btn:hover {
+  border-color: currentColor;
+  background: rgba(255, 255, 255, 0.1);
+  filter: brightness(1.22);
+}
+
+.sas-icon-btn.active {
+  border-color: currentColor;
+  background: rgba(255, 255, 255, 0.14);
+  filter: brightness(1.3);
+  box-shadow: inset 0 0 0 1px currentColor, 0 0 11px currentColor;
+}
+
+.navball-wrap {
+  display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 3px;
-  padding: 0 12px 0 4px;
   margin-top: -50px;
   position: relative;
 }
@@ -1752,6 +1931,172 @@ input[type='range']::-webkit-slider-thumb {
 
 .save-code-actions .btn {
   flex: 1;
+}
+
+/* ================= INTERACTIVE TUTORIAL GUIDE ================= */
+.tutorial-card {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(468px, calc(100vw - 32px));
+  z-index: 38;
+  border-color: rgba(56, 214, 255, 0.5);
+  background: rgba(9, 15, 27, 0.92);
+  box-shadow: 0 16px 46px rgba(0, 0, 0, 0.68), 0 0 28px rgba(56, 214, 255, 0.16);
+  animation: tutSlideIn 0.2s ease;
+}
+
+.tutorial-card.mode-vab {
+  bottom: 70px;
+}
+
+.tutorial-card.mode-flight {
+  top: 64px;
+}
+
+.tut-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  background: rgba(18, 32, 54, 0.68);
+  border-bottom: 1px solid rgba(94, 168, 255, 0.16);
+}
+
+.tut-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tut-phase-tag {
+  font-family: var(--font-display);
+  font-size: 9.5px;
+  letter-spacing: 0.1em;
+  color: var(--text-secondary);
+}
+
+.tut-progress-track {
+  width: 100%;
+  height: 3px;
+  background: rgba(255, 255, 255, 0.07);
+  overflow: hidden;
+}
+
+.tut-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #1b9bf0, #38d6ff, #32e88a);
+  transition: width 0.25s ease;
+}
+
+.tut-content {
+  padding: 12px 14px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tut-title {
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: #f4f9ff;
+}
+
+.tut-body {
+  font-size: 12px;
+  line-height: 1.5;
+  color: #cad9f0;
+}
+
+.tut-body strong {
+  color: #fff;
+  font-weight: 600;
+}
+
+.tut-body em {
+  color: var(--text-secondary);
+  font-style: italic;
+}
+
+.tut-objective {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: rgba(56, 214, 255, 0.09);
+  border: 1px solid rgba(56, 214, 255, 0.28);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: #bfefff;
+  transition: background 0.2s ease, border-color 0.2s ease, color 0.2s ease;
+}
+
+.tut-objective.complete {
+  background: rgba(50, 232, 138, 0.14);
+  border-color: rgba(50, 232, 138, 0.5);
+  color: #9bfcd0;
+}
+
+.tut-obj-icon {
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.tut-footer {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 12px 10px;
+  border-top: 1px solid rgba(94, 168, 255, 0.12);
+  background: rgba(6, 11, 20, 0.55);
+}
+
+.tut-spacer {
+  flex: 1;
+}
+
+.tutorial-highlight {
+  position: relative;
+  border-color: var(--cyan) !important;
+  box-shadow: inset 0 0 0 2px rgba(56, 214, 255, 0.85), 0 0 18px rgba(56, 214, 255, 0.42) !important;
+  animation: tutPulse 1.6s ease-in-out infinite;
+}
+
+.control-block.tutorial-highlight {
+  border-radius: 7px;
+  padding: 6px 8px;
+  background: rgba(56, 214, 255, 0.08);
+}
+
+@keyframes tutPulse {
+  0%,
+  100% {
+    box-shadow: inset 0 0 0 2px rgba(56, 214, 255, 0.82), 0 0 14px rgba(56, 214, 255, 0.38);
+  }
+  50% {
+    box-shadow: inset 0 0 0 2px rgba(50, 232, 138, 0.92), 0 0 24px rgba(56, 214, 255, 0.65);
+  }
+}
+
+@keyframes tutSlideIn {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 8px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
+/* Keep toasts clear of the VAB tutorial card */
+#app.tutorial-vab #toast-container {
+  top: 118px;
+  bottom: auto;
 }
 
 /* Toasts */

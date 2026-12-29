@@ -7,6 +7,7 @@ import {
   PartLayoutTransform,
   PropellantType,
   SpacecraftBlueprint,
+  SymmetryMode,
   VesselAnalysis,
 } from '../types';
 import {
@@ -14,6 +15,7 @@ import {
   BuiltPartHandles,
   LandingLegRig,
   ParachuteRig,
+  RcsBlockRig,
 } from './partMeshes';
 import { createPartReentryMaterial, PartReentryUniforms } from './shaders';
 import { kelvinToEmissiveColor } from './textures';
@@ -36,6 +38,7 @@ export interface PartTransformBinding {
   primary: THREE.Group;
   mirrors: THREE.Group[];
   placement: 'stack' | 'radial' | 'node';
+  symmetryMode: SymmetryMode;
 }
 
 export interface PartFrameInfo {
@@ -59,6 +62,12 @@ export interface FlightPartHandle {
   solarPivot?: THREE.Object3D;
   landingLegRig?: LandingLegRig;
   parachuteRig?: ParachuteRig;
+  rcsRig?: RcsBlockRig;
+  plumes: BuiltPartHandles['plumeGroups'];
+  radiatorMaterials: THREE.MeshStandardMaterial[];
+  tpsMaterials: THREE.MeshStandardMaterial[];
+  rcsForceN: number;
+  reactionWheelTorqueNm: [number, number, number];
   aeroLiftCoeff: number;
   panelFaceNormalLocal: THREE.Vector3;
   reentryGroup: THREE.Group | null;
@@ -99,6 +108,7 @@ export interface AssembledVessel {
   solarPivots: THREE.Object3D[];
   landingLegs: LandingLegRig[];
   parachutes: ParachuteRig[];
+  rcsBlocks: RcsBlockRig[];
   layoutMap: Map<string, PartLayoutTransform>;
   partFrames: Map<string, PartFrameInfo>;
   transformBindings: Map<string, PartTransformBinding>;
@@ -280,6 +290,7 @@ export function buildVesselObject(
   const solarPivots: THREE.Object3D[] = [];
   const landingLegs: LandingLegRig[] = [];
   const parachutes: ParachuteRig[] = [];
+  const rcsBlocks: RcsBlockRig[] = [];
   const stackHitMeshes: THREE.Object3D[] = [];
   const allPartMeshes: THREE.Object3D[] = [];
   const transformBindings = new Map<string, PartTransformBinding>();
@@ -336,6 +347,7 @@ export function buildVesselObject(
       primary: xformGroup,
       mirrors: [],
       placement: 'stack',
+      symmetryMode: 'radial',
     });
 
     radiatorMaterials.push(...built.radiatorMaterials);
@@ -343,6 +355,7 @@ export function buildVesselObject(
     plumes.push(...built.plumeGroups);
     solarPivots.push(...built.solarPivots);
     landingLegs.push(...built.landingLegs);
+    rcsBlocks.push(...built.rcsBlocks);
 
     const unitOccluderMeshes: THREE.Mesh[] = [];
     built.group.traverse((child) => {
@@ -367,6 +380,18 @@ export function buildVesselObject(
       placement: 'stack',
       anchorGroup,
       unitGroup: xformGroup,
+      rcsRig: built.rcsBlocks[0],
+      plumes: built.plumeGroups,
+      radiatorMaterials: built.radiatorMaterials,
+      tpsMaterials: built.tpsMaterials,
+      rcsForceN: (def.rcsForceKN ?? 0) * 1000,
+      reactionWheelTorqueNm: def.reactionWheelTorqueKNm
+        ? [
+            def.reactionWheelTorqueKNm[0] * 1000,
+            def.reactionWheelTorqueKNm[1] * 1000,
+            def.reactionWheelTorqueKNm[2] * 1000,
+          ]
+        : [0, 0, 0],
       aeroLiftCoeff: 0.32,
       panelFaceNormalLocal: new THREE.Vector3(0, 0, 1),
       reentryGroup,
@@ -506,6 +531,7 @@ export function buildVesselObject(
         primary: xformGroup,
         mirrors: [],
         placement: 'node',
+        symmetryMode: 'radial',
       });
 
       radiatorMaterials.push(...built.radiatorMaterials);
@@ -513,6 +539,7 @@ export function buildVesselObject(
       plumes.push(...built.plumeGroups);
       solarPivots.push(...built.solarPivots);
       landingLegs.push(...built.landingLegs);
+      rcsBlocks.push(...built.rcsBlocks);
 
       const unitOccluderMeshes: THREE.Mesh[] = [];
       built.group.traverse((child) => {
@@ -537,6 +564,18 @@ export function buildVesselObject(
         placement: 'node',
         anchorGroup,
         unitGroup: xformGroup,
+        rcsRig: built.rcsBlocks[0],
+        plumes: built.plumeGroups,
+        radiatorMaterials: built.radiatorMaterials,
+        tpsMaterials: built.tpsMaterials,
+        rcsForceN: (def.rcsForceKN ?? 0) * 1000,
+        reactionWheelTorqueNm: def.reactionWheelTorqueKNm
+          ? [
+              def.reactionWheelTorqueKNm[0] * 1000,
+              def.reactionWheelTorqueKNm[1] * 1000,
+              def.reactionWheelTorqueKNm[2] * 1000,
+            ]
+          : [0, 0, 0],
         aeroLiftCoeff: 0.32,
         panelFaceNormalLocal: new THREE.Vector3(0, 0, 1),
         reentryGroup,
@@ -592,12 +631,16 @@ export function buildVesselObject(
     const frac = inst.radialHeightFrac ?? 0.5;
     const baseAngle = inst.radialAngle ?? 0;
     const localAttachY = (frac - 0.5) * parentFrame.height;
-    const sym = inst.symmetry || 1;
+    const isMirror = inst.symmetryMode === 'mirror';
+    const sym = isMirror ? 2 : inst.symmetry || 1;
     const xformCopies: THREE.Group[] = [];
 
     for (let k = 0; k < sym; k++) {
-      const angle = baseAngle + (k * Math.PI * 2) / sym;
-      const built = buildPartUnitMesh(def, inst, options.cutaway);
+      const isMirroredCopy = isMirror && k === 1;
+      const angle = isMirroredCopy
+        ? Math.PI - baseAngle
+        : baseAngle + (k * Math.PI * 2) / sym;
+      const built = buildPartUnitMesh(def, inst, options.cutaway, isMirroredCopy);
 
       const isVert = def.radialOrientation === 'vertical';
       const isTank = Boolean(def.tank);
@@ -624,8 +667,20 @@ export function buildVesselObject(
       anchorGroup.quaternion.copy(mountWorldQuat);
 
       const xformGroup = new THREE.Group();
-      if (inst.offset) xformGroup.position.set(inst.offset[0], inst.offset[1], inst.offset[2]);
-      if (inst.rotation) xformGroup.rotation.set(inst.rotation[0], inst.rotation[1], inst.rotation[2]);
+      if (inst.offset) {
+        xformGroup.position.set(
+          inst.offset[0],
+          inst.offset[1],
+          isMirroredCopy ? -inst.offset[2] : inst.offset[2]
+        );
+      }
+      if (inst.rotation) {
+        xformGroup.rotation.set(
+          isMirroredCopy ? -inst.rotation[0] : inst.rotation[0],
+          isMirroredCopy ? -inst.rotation[1] : inst.rotation[1],
+          inst.rotation[2]
+        );
+      }
 
       if (isVert) {
         const strutLen = def.diameter * 0.52 + 0.22;
@@ -658,6 +713,7 @@ export function buildVesselObject(
         const excludeRoots = new Set<THREE.Object3D>([
           ...built.plumeGroups.map((p) => p.group),
           ...built.parachutes.map((c) => c.canopyPivot),
+          ...built.rcsBlocks.flatMap((b) => b.nozzles.map((n) => n.plumeGroup)),
         ]);
         if (unitSolarPivot && unitSolarPivot instanceof THREE.Group) {
           const shell = createReentryShellForPart(unitSolarPivot, excludeRoots);
@@ -682,15 +738,23 @@ export function buildVesselObject(
       solarPivots.push(...built.solarPivots);
       landingLegs.push(...built.landingLegs);
       parachutes.push(...built.parachutes);
+      rcsBlocks.push(...built.rcsBlocks);
 
+      const nonSolidRoots = new Set<THREE.Object3D>([
+        ...built.plumeGroups.map((p) => p.group),
+        ...built.rcsBlocks.flatMap((b) => b.nozzles.map((n) => n.plumeGroup)),
+      ]);
       const unitOccluderMeshes: THREE.Mesh[] = [];
-      built.group.traverse((child) => {
-        if ((child as THREE.Mesh).isMesh) {
-          const m = child as THREE.Mesh;
+      const collectSolidMeshes = (node: THREE.Object3D) => {
+        if (nonSolidRoots.has(node)) return;
+        if ((node as THREE.Mesh).isMesh) {
+          const m = node as THREE.Mesh;
           allPartMeshes.push(m);
           unitOccluderMeshes.push(m);
         }
-      });
+        for (const c of node.children) collectSolidMeshes(c);
+      };
+      collectSolidMeshes(built.group);
 
       const aeroSpec = estimatePartAeroSpec(def, def.diameter / 2, def.height);
       const wingReach =
@@ -708,6 +772,8 @@ export function buildVesselObject(
           ? 3.0
           : isVert
           ? 0.0
+          : def.rcsForceKN
+          ? 0.35
           : 1.5;
 
       const localWingPos = new THREE.Vector3(wingReach, 0, 0)
@@ -731,6 +797,18 @@ export function buildVesselObject(
         solarPivot: unitSolarPivot,
         landingLegRig: unitLegRig,
         parachuteRig: unitChuteRig,
+        rcsRig: built.rcsBlocks[0],
+        plumes: built.plumeGroups,
+        radiatorMaterials: built.radiatorMaterials,
+        tpsMaterials: built.tpsMaterials,
+        rcsForceN: (def.rcsForceKN ?? 0) * 1000,
+        reactionWheelTorqueNm: def.reactionWheelTorqueKNm
+          ? [
+              def.reactionWheelTorqueKNm[0] * 1000,
+              def.reactionWheelTorqueKNm[1] * 1000,
+              def.reactionWheelTorqueKNm[2] * 1000,
+            ]
+          : [0, 0, 0],
         aeroLiftCoeff: def.aeroWing?.liftCoeff ?? (aeroSpec.isWingPanel ? 1.18 : 0.32),
         panelFaceNormalLocal: isSolar ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(0, 0, 1),
         reentryGroup,
@@ -778,6 +856,7 @@ export function buildVesselObject(
         primary: xformCopies[0],
         mirrors: xformCopies.slice(1),
         placement: 'radial',
+        symmetryMode: isMirror ? 'mirror' : 'radial',
       });
     }
   }
@@ -1124,6 +1203,7 @@ export function buildVesselObject(
     solarPivots,
     landingLegs,
     parachutes,
+    rcsBlocks,
     layoutMap,
     partFrames,
     transformBindings,

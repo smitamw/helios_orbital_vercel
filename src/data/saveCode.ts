@@ -29,6 +29,8 @@ interface CompactPartV1 {
   ad?: [number, number, number];
   /** Symmetry count (omitted = 1) */
   sy?: 1 | 2 | 3 | 4;
+  /** Symmetry mode: omitted = 'radial', 'm' = bilateral 'mirror' */
+  sm?: 'm';
   /** Enabled flag (omitted = true) */
   en?: 0;
   /** VASIMR mode (0..1) */
@@ -178,6 +180,7 @@ export function encodeCraftSaveCode(bp: SpacecraftBlueprint): string {
       out.ad = [round4(inst.attachDir[0]), round4(inst.attachDir[1]), round4(inst.attachDir[2])];
     }
     if (inst.symmetry && inst.symmetry !== 1) out.sy = inst.symmetry;
+    if (inst.placement === 'radial' && inst.symmetryMode === 'mirror') out.sm = 'm';
     if (inst.enabled === false) out.en = 0;
     if (inst.vasimrMode !== undefined) out.vm = round4(inst.vasimrMode);
     if (inst.paintScheme && inst.paintScheme !== 'default') out.ps = inst.paintScheme;
@@ -289,9 +292,11 @@ function validateRawBlueprintJson(raw: unknown): DecodeSaveCodeResult {
       typeof p.parentUid === 'string' ? oldToNewUid.get(p.parentUid) : undefined;
     if (!mappedParent) continue;
 
+    const symMode =
+      placement === 'radial' && p.symmetryMode === 'mirror' ? ('mirror' as const) : undefined;
     const symRaw = Number(p.symmetry ?? 1);
     const sym = (
-      placement === 'node' ? 1 : [1, 2, 3, 4].includes(symRaw) ? symRaw : 1
+      placement === 'node' ? 1 : symMode === 'mirror' ? 2 : [1, 2, 3, 4].includes(symRaw) ? symRaw : 1
     ) as 1 | 2 | 3 | 4;
 
     const inst: PartInstance = {
@@ -300,6 +305,7 @@ function validateRawBlueprintJson(raw: unknown): DecodeSaveCodeResult {
       placement,
       parentUid: mappedParent,
       symmetry: sym,
+      symmetryMode: symMode,
       enabled: p.enabled !== false,
     };
     if (placement === 'radial') {
@@ -429,8 +435,16 @@ export function decodeCraftSaveCode(rawInput: string): DecodeSaveCodeResult {
     if (!parentUid) continue;
     const uid = shortToUid.get(item.i) ?? nextUid('imp');
     const placement = item.pl === 'n' ? 'node' : 'radial';
+    const symMode =
+      placement === 'radial' && item.sm === 'm' ? ('mirror' as const) : undefined;
     const sym = (
-      placement === 'node' ? 1 : [1, 2, 3, 4].includes(item.sy ?? 1) ? item.sy ?? 1 : 1
+      placement === 'node'
+        ? 1
+        : symMode === 'mirror'
+        ? 2
+        : [1, 2, 3, 4].includes(item.sy ?? 1)
+        ? item.sy ?? 1
+        : 1
     ) as 1 | 2 | 3 | 4;
 
     const inst: PartInstance = {
@@ -439,6 +453,7 @@ export function decodeCraftSaveCode(rawInput: string): DecodeSaveCodeResult {
       placement,
       parentUid,
       symmetry: sym,
+      symmetryMode: symMode,
       enabled: item.en !== 0,
     };
     if (placement === 'radial') {

@@ -267,7 +267,7 @@ export const PART_CATALOG: PartDefinition[] = [
     shortName: 'Aegis Bridge',
     category: 'habitation',
     description:
-      'Pressurized flight deck with star-trackers, autonomous guidance computer, reaction wheels, and shielded cockpit.',
+      'Pressurized flight deck with star-trackers, autonomous guidance computer, high-torque CMG reaction wheels (180 kN·m pitch/yaw, 120 kN·m roll), and shielded cockpit.',
     attachMode: 'inline',
     diameter: 3.8,
     height: 2.8,
@@ -276,7 +276,7 @@ export const PART_CATALOG: PartDefinition[] = [
     basePowerDrawKW: 6.5,
     baseHeatKW: 6.8,
     baseShieldingGcm2: 18,
-    rcsTorqueKNm: 45,
+    reactionWheelTorqueKNm: [180, 120, 180],
     meshStyle: 'command-bridge',
   },
   {
@@ -308,7 +308,6 @@ export const PART_CATALOG: PartDefinition[] = [
     crewCapacity: 0,
     basePowerDrawKW: 2.0,
     baseHeatKW: 2.0,
-    rcsTorqueKNm: 20,
     meshStyle: 'docking-hub',
   },
 
@@ -831,16 +830,17 @@ export const PART_CATALOG: PartDefinition[] = [
   },
   {
     id: 'struct-rcs',
-    name: 'RCS Attitude Thruster Quad',
-    shortName: 'RCS Quad',
+    name: 'RCS Attitude Thruster Block',
+    shortName: 'RCS Block',
     category: 'shielding',
-    description: 'Radial cold-gas/hydrazine attitude control thrusters providing strong rotational torque.',
+    description:
+      '5-way radial attitude control thruster cluster (90 kN per nozzle). Torque scales directly with lever arm from Center of Mass — mount near nose & tail for peak pitch/yaw authority!',
     attachMode: 'radial',
     radialOrientation: 'outward',
     diameter: 0.7,
     height: 0.7,
     dryMassKg: 160,
-    rcsTorqueKNm: 55,
+    rcsForceKN: 90,
     meshStyle: 'rcs-quad',
   },
   {

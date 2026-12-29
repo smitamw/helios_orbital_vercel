@@ -47,6 +47,7 @@ import {
 } from '../types';
 import {
   applyLandingLegPose,
+  BuiltPartHandles,
   LandingLegRig,
 } from './partMeshes';
 import {
@@ -181,6 +182,7 @@ export interface FlightTelemetry {
   speActive: boolean;
 
   sasMode: SasMode;
+  sasEnabled: boolean;
   cameraMode: FlightCameraMode;
   effectiveCameraMode: 'free' | 'orbital' | 'locked';
   mapView: boolean;
@@ -279,6 +281,7 @@ export class FlightSceneController {
   onVelocityModeChange?: (mode: VelocityDisplayMode) => void;
   onAeroOverlayChange?: (enabled: boolean) => void;
   onChutesChange?: (stateLabel: string) => void;
+  onSasChange?: (enabled: boolean, mode: SasMode) => void;
 
   private active = false;
   private blueprint: SpacecraftBlueprint | null = null;
@@ -298,7 +301,9 @@ export class FlightSceneController {
   private angularVel = new THREE.Vector3();
   private throttle = 0;
   private timeWarp = 1;
+  private sasEnabled = true;
   private sasMode: SasMode = 'prograde';
+  private sasHoldQuat = new THREE.Quaternion();
   private velocityMode: VelocityDisplayMode = 'orbital';
   private mapView = false;
   private solarFeatherMode = false;
@@ -464,7 +469,15 @@ export class FlightSceneController {
 
     this.controls = new OrbitControls(this.camLocalProxy, rendererDom);
     this.controls.enableDamping = true;
-    this.controls.dampingFactor = 0.08;
+    this.controls.dampingFactor = 0.07;
+    this.controls.screenSpacePanning = true;
+    this.controls.panSpeed = 1.05;
+    this.controls.rotateSpeed = 0.85;
+    this.controls.mouseButtons = {
+      LEFT: THREE.MOUSE.PAN,
+      MIDDLE: THREE.MOUSE.DOLLY,
+      RIGHT: THREE.MOUSE.ROTATE,
+    };
     this.controls.minPolarAngle = 0.06;
     this.controls.maxPolarAngle = Math.PI - 0.06;
     this.controls.minDistance = 6;
@@ -935,12 +948,22 @@ export class FlightSceneController {
     if (target.reentryGroup) target.reentryGroup.visible = false;
     this.stripDestroyedPartResources(target);
 
-    // Silence any engine plumes attached to this detached part immediately
-    for (const pl of this.vessel.plumes) {
-      if (pl.uid === target.uid) {
-        pl.group.visible = false;
-        if (pl.light) pl.light.intensity = 0;
+    // Silence any engine plumes, RCS plumes, and ship-driven radiator glow on THIS detached copy only
+    for (const pl of target.plumes) {
+      pl.group.visible = false;
+      if (pl.light) pl.light.intensity = 0;
+    }
+    if (target.rcsRig) {
+      for (const nz of target.rcsRig.nozzles) {
+        nz.plumeGroup.visible = false;
+        nz.plumeUniforms.uIntensity.value = 0;
       }
+    }
+    if (target.radiatorMaterials.length > 0) {
+      updateRadiatorMaterials(target.radiatorMaterials, 275);
+    }
+    if (target.tpsMaterials.length > 0) {
+      updateRadiatorMaterials(target.tpsMaterials, 275);
     }
 
     this.vessel.root.updateMatrixWorld(true);
@@ -1041,10 +1064,14 @@ export class FlightSceneController {
     if (part.reentryGroup) part.reentryGroup.visible = false;
     this.stripDestroyedPartResources(part);
 
-    for (const pl of this.vessel.plumes) {
-      if (pl.uid === part.uid) {
-        pl.group.visible = false;
-        if (pl.light) pl.light.intensity = 0;
+    for (const pl of part.plumes) {
+      pl.group.visible = false;
+      if (pl.light) pl.light.intensity = 0;
+    }
+    if (part.rcsRig) {
+      for (const nz of part.rcsRig.nozzles) {
+        nz.plumeGroup.visible = false;
+        nz.plumeUniforms.uIntensity.value = 0;
       }
     }
 
@@ -1211,6 +1238,12 @@ export class FlightSceneController {
       this.vessel.root.visible = false;
       for (const p of this.vessel.flightParts) {
         if (p.reentryGroup) p.reentryGroup.visible = false;
+        if (p.rcsRig) {
+          for (const nz of p.rcsRig.nozzles) {
+            nz.plumeGroup.visible = false;
+            nz.plumeUniforms.uIntensity.value = 0;
+          }
+        }
       }
     }
 
@@ -1354,7 +1387,9 @@ export class FlightSceneController {
     this.inGroundContact = false;
     this.throttle = 0;
     this.timeWarp = 1;
+    this.sasEnabled = true;
     this.sasMode = 'prograde';
+    this.sasHoldQuat.copy(this.shipQuat);
     this.mapView = false;
     this.metSec = 0;
     this.sunShipVisibility = 1.0;
@@ -1413,6 +1448,21 @@ export class FlightSceneController {
 
   setSasMode(mode: SasMode): void {
     this.sasMode = mode;
+    this.sasEnabled = true;
+    if (mode === 'stability') {
+      this.sasHoldQuat.copy(this.shipQuat);
+    }
+    this.onSasChange?.(this.sasEnabled, this.sasMode);
+  }
+
+  toggleSas(): boolean {
+    this.sasEnabled = !this.sasEnabled;
+    if (this.sasEnabled) {
+      this.sasMode = 'stability';
+      this.sasHoldQuat.copy(this.shipQuat);
+    }
+    this.onSasChange?.(this.sasEnabled, this.sasMode);
+    return this.sasEnabled;
   }
 
   getCameraMode(): FlightCameraMode {
@@ -1551,11 +1601,25 @@ export class FlightSceneController {
   }
 
   toggleSolarFeatherMode(): boolean {
+    if (
+      this.destroyed ||
+      !this.vessel ||
+      !this.vessel.flightParts.some((p) => !p.detached && Boolean(p.solarPivot))
+    ) {
+      return this.solarFeatherMode;
+    }
     this.solarFeatherMode = !this.solarFeatherMode;
     return this.solarFeatherMode;
   }
 
   toggleLandingGear(): boolean {
+    if (
+      this.destroyed ||
+      !this.vessel ||
+      !this.vessel.flightParts.some((p) => !p.detached && Boolean(p.landingLegRig))
+    ) {
+      return this.landingGearDeployed;
+    }
     this.landingGearDeployed = !this.landingGearDeployed;
     return this.landingGearDeployed;
   }
@@ -1751,6 +1815,7 @@ export class FlightSceneController {
       }
     }
 
+    this.sasEnabled = true;
     if (isDescentPreset) {
       this.sasMode = 'radialOut';
       const upDir = vec3DToThree(vNorm(this.pos));
@@ -1766,6 +1831,8 @@ export class FlightSceneController {
           : vec3DToThree(vNorm(this.vel));
       this.shipQuat.setFromUnitVectors(new THREE.Vector3(0, 1, 0), targetDir);
     }
+    this.sasHoldQuat.copy(this.shipQuat);
+    this.angularVel.set(0, 0, 0);
     if (this.vessel) {
       this.vessel.root.visible = !this.mapView;
       this.vessel.root.quaternion.copy(this.shipQuat);
@@ -1859,6 +1926,7 @@ export class FlightSceneController {
     if (this.destroyed) return;
     if (k === 'z') this.throttle = 1;
     if (k === 'x') this.throttle = 0;
+    if (k === 't') this.toggleSas();
     if (k === 'm') this.toggleMapView();
     if (k === 'v') this.cycleCameraMode();
     if (k === 'g') this.toggleLandingGear();
@@ -1952,7 +2020,7 @@ export class FlightSceneController {
     windDirWorld: THREE.Vector3,
     dtReal: number
   ): void {
-    if (!this.vessel) return;
+    if (!this.vessel || this.destroyed) return;
     this.vessel.root.quaternion.copy(this.shipQuat);
     this.vessel.root.updateMatrixWorld(true);
 
@@ -2132,7 +2200,11 @@ export class FlightSceneController {
 
     const invShipQuat = this.shipQuat.clone().invert();
     const windLocal = windWorldVec.clone().applyQuaternion(invShipQuat).normalize();
-    const comLocal = new THREE.Vector3(0, this.baseAnalysis.centerOfMassY, 0);
+    const comLocal = new THREE.Vector3(
+      this.baseAnalysis.centerOfMass[0],
+      this.baseAnalysis.centerOfMass[1],
+      this.baseAnalysis.centerOfMass[2]
+    );
 
     let activeShield: FlightPartHandle | null = null;
     for (const p of this.vessel.flightParts) {
@@ -2595,6 +2667,12 @@ export class FlightSceneController {
   }
 
   private updateLandingGearPose(dtReal: number): void {
+    if (!this.vessel || this.destroyed) return;
+    const hasIntactLegs = this.vessel.flightParts.some(
+      (p) => !p.detached && Boolean(p.landingLegRig)
+    );
+    if (!hasIntactLegs) return;
+
     const target = this.landingGearDeployed ? 1 : 0;
     const rate = 0.85;
     if (this.gearDeployFrac < target) {
@@ -2602,12 +2680,11 @@ export class FlightSceneController {
     } else if (this.gearDeployFrac > target) {
       this.gearDeployFrac = Math.max(target, this.gearDeployFrac - dtReal * rate);
     }
-    if (!this.vessel) return;
     for (const p of this.vessel.flightParts) {
-      if (p.landingLegRig) {
-        p.landingLegRig.compressionM *= Math.exp(-10 * dtReal);
-        applyLandingLegPose(p.landingLegRig, this.gearDeployFrac);
-      }
+      // Strictly skip detached landing gear so severed parts stay frozen at detachment state!
+      if (p.detached || !p.landingLegRig) continue;
+      p.landingLegRig.compressionM *= Math.exp(-10 * dtReal);
+      applyLandingLegPose(p.landingLegRig, this.gearDeployFrac);
     }
   }
 
@@ -2631,8 +2708,10 @@ export class FlightSceneController {
 
     // Sample procedural terrain directly under spacecraft center for Radar Altitude (AGL)
     const centerTerrain = sampleTerrainAtWorldPos(this.bodyId, this.pos, planetRotY);
+    const hasIntactLegsNow =
+      this.vessel?.flightParts.some((p) => !p.detached && Boolean(p.landingLegRig)) ?? false;
     const legExtraDrop =
-      this.baseAnalysis?.hasLandingLegs && this.gearDeployFrac > 0.4 ? 2.4 * this.gearDeployFrac : 0;
+      hasIntactLegsNow && this.gearDeployFrac > 0.4 ? 2.4 * this.gearDeployFrac : 0;
     this.lastRadarAltM = Math.max(
       0,
       sphereAltM - centerTerrain.elevationM - (shipHalfH + legExtraDrop)
@@ -2919,8 +2998,9 @@ export class FlightSceneController {
 
     // Apply crumple-zone impulse & spin torque from any non-fatal part shatters this frame!
     if (brokenThisFrame > 0) {
-      if (this.sasMode !== 'manual' && this.sasMode !== 'radialOut') {
-        this.sasMode = 'manual';
+      if (this.sasEnabled && this.sasMode !== 'stability' && this.sasMode !== 'radialOut') {
+        this.sasMode = 'stability';
+        this.sasHoldQuat.copy(this.shipQuat);
       }
       // Cap total crumple dv this frame to realistic deceleration (never rebound faster than incoming speed!)
       const maxCrushDv = Math.min(22, Math.max(4, vGroundRel.length() * 0.72));
@@ -2942,8 +3022,9 @@ export class FlightSceneController {
       avgNormal.normalize();
 
       // Release orbital SAS lock on terrain contact so the lander physically settles onto slopes!
-      if (this.sasMode !== 'manual' && this.sasMode !== 'radialOut') {
-        this.sasMode = 'manual';
+      if (this.sasEnabled && this.sasMode !== 'stability' && this.sasMode !== 'radialOut') {
+        this.sasMode = 'stability';
+        this.sasHoldQuat.copy(this.shipQuat);
       }
 
       // Position de-penetration correction so footpads never sink beneath the 3D terrain surface
@@ -3445,7 +3526,14 @@ export class FlightSceneController {
 
     // 4. Attitude Control (skip while firmly landed on planetary surface so body-fixed attitude stays locked!)
     if (!this.softLanded) {
-      this.updateAttitude(dtReal, perPartAero.aeroTorqueLocalNm, wetMassKg);
+      this.updateAttitude(dtReal, perPartAero.aeroTorqueLocalNm, wetMassKg, totalTimeSec);
+    } else if (this.vessel) {
+      for (const blk of this.vessel.rcsBlocks) {
+        for (const nz of blk.nozzles) {
+          nz.plumeGroup.visible = false;
+          nz.plumeUniforms.uIntensity.value = 0;
+        }
+      }
     }
 
     // 5. Electrical Power & Battery (only intact solar panels, reactors & RTGs generate power!)
@@ -3832,6 +3920,7 @@ export class FlightSceneController {
       speedMS: displaySpeedMS,
       velocityMode: this.velocityMode,
       sasMode: this.sasMode,
+      sasEnabled: this.sasEnabled,
       destroyed: this.destroyed,
     };
 
@@ -4034,6 +4123,7 @@ export class FlightSceneController {
       beltName: envRad.beltName,
       speActive: this.speActive,
       sasMode: this.sasMode,
+      sasEnabled: this.sasEnabled,
       cameraMode: this.cameraMode,
       effectiveCameraMode: this.computeEffectiveCameraMode(),
       mapView: this.mapView,
@@ -4083,92 +4173,350 @@ export class FlightSceneController {
     return dv;
   }
 
+  private computeLiveAttitudeDynamics(wetMassKg: number): {
+    comLocal: THREE.Vector3;
+    inertia: THREE.Vector3;
+    rwMaxNm: THREE.Vector3;
+    nozzles: {
+      tauNm: THREE.Vector3;
+      forceN: number;
+      plumeGroup: THREE.Group;
+      plumeUniforms: { uIntensity: { value: number }; uTime: { value: number } };
+    }[];
+    maxPosNm: THREE.Vector3;
+    maxNegNm: THREE.Vector3;
+  } {
+    const comLocal = new THREE.Vector3();
+    const inertia = new THREE.Vector3();
+    const rwMaxNm = new THREE.Vector3();
+    const nozzles: {
+      tauNm: THREE.Vector3;
+      forceN: number;
+      plumeGroup: THREE.Group;
+      plumeUniforms: { uIntensity: { value: number }; uTime: { value: number } };
+    }[] = [];
+
+    if (!this.vessel) {
+      const len = Math.max(12, this.baseAnalysis?.totalHeightM ?? 24);
+      const moi = Math.max(5e5, (1 / 12) * Math.max(1000, wetMassKg) * len * len);
+      return {
+        comLocal,
+        inertia: new THREE.Vector3(moi, moi * 0.25, moi),
+        rwMaxNm,
+        nozzles,
+        maxPosNm: new THREE.Vector3(),
+        maxNegNm: new THREE.Vector3(),
+      };
+    }
+
+    // 1. Live propellant fill fractions per propellant type
+    const propFill: Record<PropellantType, number> = {
+      lh2: this.propMax.lh2 > 0 ? this.propCurrent.lh2 / this.propMax.lh2 : 0,
+      methalox: this.propMax.methalox > 0 ? this.propCurrent.methalox / this.propMax.methalox : 0,
+      argon: this.propMax.argon > 0 ? this.propCurrent.argon / this.propMax.argon : 0,
+      xenon: this.propMax.xenon > 0 ? this.propCurrent.xenon / this.propMax.xenon : 0,
+    };
+
+    // 2. Live 3D Center of Mass & intact Reaction Wheel torque (from Aegis Bridges)
+    let totalMass = 0;
+    const partMasses: number[] = [];
+    for (const p of this.vessel.flightParts) {
+      if (p.detached) {
+        partMasses.push(0);
+        if (p.rcsRig) {
+          for (const nz of p.rcsRig.nozzles) {
+            nz.plumeGroup.visible = false;
+            nz.plumeUniforms.uIntensity.value = 0;
+          }
+        }
+        continue;
+      }
+      const fuelKg =
+        p.tankPropellant && p.tankCapacityKg > 0
+          ? p.tankCapacityKg * propFill[p.tankPropellant]
+          : 0;
+      const m = p.dryMassKg + fuelKg;
+      partMasses.push(m);
+      totalMass += m;
+      comLocal.addScaledVector(p.localCenter, m);
+
+      rwMaxNm.x += p.reactionWheelTorqueNm[0];
+      rwMaxNm.y += p.reactionWheelTorqueNm[1];
+      rwMaxNm.z += p.reactionWheelTorqueNm[2];
+    }
+
+    if (totalMass > 1) {
+      comLocal.divideScalar(totalMass);
+    }
+
+    // 3. Live Principal Moment of Inertia Tensor (Ix pitch, Iy roll, Iz yaw) + RCS Nozzle Torques (r × F)
+    let ix = 0;
+    let iy = 0;
+    let iz = 0;
+    const maxPosNm = rwMaxNm.clone();
+    const maxNegNm = rwMaxNm.clone();
+    const partShipQuat = new THREE.Quaternion();
+    const arm = new THREE.Vector3();
+    const forceShip = new THREE.Vector3();
+
+    for (let i = 0; i < this.vessel.flightParts.length; i++) {
+      const p = this.vessel.flightParts[i];
+      const m = partMasses[i];
+      if (p.detached || m <= 0) continue;
+
+      const dx = p.localCenter.x - comLocal.x;
+      const dy = p.localCenter.y - comLocal.y;
+      const dz = p.localCenter.z - comLocal.z;
+      const r = p.radiusM;
+      const h = p.heightM;
+      const isOutward = p.placement === 'radial' && (p.isWingPanel || p.rcsForceN > 0);
+      const iSelfAxis = 0.5 * m * r * r;
+      const iSelfTrans = m * (0.25 * r * r + (h * h) / 12);
+      ix += (isOutward ? iSelfAxis : iSelfTrans) + m * (dy * dy + dz * dz);
+      iy += (isOutward ? iSelfTrans : iSelfAxis) + m * (dx * dx + dz * dz);
+      iz += iSelfTrans + m * (dx * dx + dy * dy);
+
+      if (p.rcsRig && p.rcsForceN > 0) {
+        partShipQuat.copy(p.anchorGroup.quaternion).multiply(p.unitGroup.quaternion);
+        arm.copy(p.localCenter).sub(comLocal);
+        for (const nz of p.rcsRig.nozzles) {
+          forceShip.copy(nz.forceDirLocal).applyQuaternion(partShipQuat).multiplyScalar(p.rcsForceN);
+          const tauNm = new THREE.Vector3().crossVectors(arm, forceShip);
+          nozzles.push({
+            tauNm,
+            forceN: p.rcsForceN,
+            plumeGroup: nz.plumeGroup,
+            plumeUniforms: nz.plumeUniforms,
+          });
+          if (tauNm.x > 0) maxPosNm.x += tauNm.x;
+          else maxNegNm.x += -tauNm.x;
+          if (tauNm.y > 0) maxPosNm.y += tauNm.y;
+          else maxNegNm.y += -tauNm.y;
+          if (tauNm.z > 0) maxPosNm.z += tauNm.z;
+          else maxNegNm.z += -tauNm.z;
+        }
+      }
+    }
+
+    inertia.set(Math.max(1.5e4, ix), Math.max(8e3, iy), Math.max(1.5e4, iz));
+    return { comLocal, inertia, rwMaxNm, nozzles, maxPosNm, maxNegNm };
+  }
+
   private updateAttitude(
     dtReal: number,
     aeroTorqueLocalNm: THREE.Vector3,
-    wetMassKg: number
+    wetMassKg: number,
+    totalTimeSec: number
   ): void {
     const manualPitch = (this.keys.has('w') ? 1 : 0) - (this.keys.has('s') ? 1 : 0);
     const manualYaw = (this.keys.has('d') ? 1 : 0) - (this.keys.has('a') ? 1 : 0);
     const manualRoll = (this.keys.has('e') ? 1 : 0) - (this.keys.has('q') ? 1 : 0);
 
-    if (manualPitch !== 0 || manualYaw !== 0 || manualRoll !== 0) {
-      this.sasMode = 'manual';
+    // Manual pitch/yaw while locked onto an orbital SAS vector smoothly switches to Stability Hold (KSP behavior)
+    if (this.sasEnabled && this.sasMode !== 'stability' && (manualPitch !== 0 || manualYaw !== 0)) {
+      this.sasMode = 'stability';
+      this.sasHoldQuat.copy(this.shipQuat);
     }
 
-    const len = Math.max(12, this.baseAnalysis?.totalHeightM ?? 24);
-    const moi = Math.max(8e5, (1 / 12) * wetMassKg * len * len);
-    const aeroAlpha = aeroTorqueLocalNm.clone().divideScalar(moi);
-    aeroAlpha.clampLength(0, 3.5);
+    const dyn = this.computeLiveAttitudeDynamics(wetMassKg);
+    const ix = dyn.inertia.x;
+    const iy = dyn.inertia.y;
+    const iz = dyn.inertia.z;
 
-    if (this.sasMode === 'manual') {
-      const accel = 1.6;
-      this.angularVel.x += (manualPitch * accel + aeroAlpha.x) * dtReal;
-      this.angularVel.z += (manualYaw * accel + aeroAlpha.z) * dtReal;
-      this.angularVel.y += (manualRoll * accel + aeroAlpha.y) * dtReal;
-      this.angularVel.multiplyScalar(Math.exp(-2.2 * dtReal));
-
-      const dq = new THREE.Quaternion().setFromEuler(
-        new THREE.Euler(
-          this.angularVel.x * dtReal,
-          this.angularVel.y * dtReal,
-          this.angularVel.z * dtReal
-        )
-      );
-      this.shipQuat.multiply(dq).normalize();
-    } else {
-      let targetVec: Vec3D;
+    // Precompute world target direction for directional SAS modes
+    let targetDirWorld: THREE.Vector3 | null = null;
+    if (this.sasEnabled && this.sasMode !== 'stability') {
       const refVel = this.getDisplayVelocityWorld();
       const vDir = vLen(refVel) > 0.05 ? vNorm(refVel) : vNorm(this.pos);
       const rDir = vNorm(this.pos);
-      const hDir = vNorm({
-        x: this.pos.y * this.vel.z - this.pos.z * this.vel.y,
-        y: this.pos.z * this.vel.x - this.pos.x * this.vel.z,
-        z: this.pos.x * this.vel.y - this.pos.y * this.vel.x,
-      });
+      const hRaw = vCross(this.pos, this.vel);
+      const hDir = vLen(hRaw) > 1e-4 ? vNorm(hRaw) : { x: 0, y: 1, z: 0 };
 
+      let tv: Vec3D = vDir;
       switch (this.sasMode) {
         case 'prograde':
-          targetVec = vDir;
+          tv = vDir;
           break;
         case 'retrograde':
-          targetVec = vScale(vDir, -1);
+          tv = vScale(vDir, -1);
           break;
         case 'normal':
-          targetVec = hDir;
+          tv = hDir;
           break;
         case 'antinormal':
-          targetVec = vScale(hDir, -1);
+          tv = vScale(hDir, -1);
           break;
         case 'radialOut':
-          targetVec = rDir;
+          tv = rDir;
           break;
-        default:
-          targetVec = vDir;
+        case 'radialIn':
+          tv = vScale(rDir, -1);
+          break;
+      }
+      targetDirWorld = vec3DToThree(tv).normalize();
+    }
+
+    // Substepped rigid-body Euler integration using ACTUAL reaction wheel + RCS thruster forces (no slerp tweening!)
+    const dtClamped = Math.min(0.05, Math.max(0.0005, dtReal));
+    const substeps = 4;
+    const h = dtClamped / substeps;
+
+    const invShipQ = new THREE.Quaternion();
+    const errQ = new THREE.Quaternion();
+    const thetaErr = new THREE.Vector3();
+    const tLocal = new THREE.Vector3();
+    const uCmd = new THREE.Vector3();
+    const tauCtrl = new THREE.Vector3();
+    const dq = new THREE.Quaternion();
+    const omegaAxis = new THREE.Vector3();
+    const lastNozzleThrottles = new Float32Array(dyn.nozzles.length);
+
+    const computePdEffort = (
+      errRad: number,
+      omegaRadS: number,
+      maxPosNm: number,
+      maxNegNm: number,
+      axisI: number
+    ): number => {
+      const maxPosA = maxPosNm / axisI;
+      const maxNegA = maxNegNm / axisI;
+      const brakingA = errRad >= 0 ? maxNegA : maxPosA;
+      if (maxPosA < 1e-6 && maxNegA < 1e-6) return 0;
+
+      // Optimal braking velocity curve prevents overshoot on heavy, low-torque craft
+      const absErr = Math.abs(errRad);
+      const brakeSpeed = Math.sqrt(1.5 * Math.max(1e-4, brakingA) * absErr);
+      const linearSpeed = 2.6 * absErr;
+      const desiredOmega = Math.sign(errRad) * Math.min(1.65, linearSpeed, brakeSpeed);
+      const cmdAlpha = (desiredOmega - omegaRadS) / 0.2;
+      const availA = cmdAlpha >= 0 ? maxPosA : maxNegA;
+      if (availA < 1e-6) return 0;
+      return Math.max(-1, Math.min(1, cmdAlpha / availA));
+    };
+
+    for (let s = 0; s < substeps; s++) {
+      if (!this.sasEnabled) {
+        // SAS OFF: pure pilot torque with zero artificial damping
+        uCmd.set(manualPitch, manualRoll, manualYaw);
+      } else if (this.sasMode === 'stability') {
+        if (manualPitch !== 0 || manualYaw !== 0 || manualRoll !== 0) {
+          this.sasHoldQuat.copy(this.shipQuat);
+        }
+        invShipQ.copy(this.shipQuat).invert();
+        errQ.copy(invShipQ).multiply(this.sasHoldQuat);
+        if (errQ.w < 0) errQ.set(-errQ.x, -errQ.y, -errQ.z, -errQ.w);
+        const vMag = Math.hypot(errQ.x, errQ.y, errQ.z);
+        if (vMag > 1e-6) {
+          const ang = 2 * Math.atan2(vMag, errQ.w);
+          thetaErr.set((errQ.x / vMag) * ang, (errQ.y / vMag) * ang, (errQ.z / vMag) * ang);
+        } else {
+          thetaErr.set(0, 0, 0);
+        }
+
+        uCmd.x =
+          manualPitch !== 0
+            ? manualPitch
+            : computePdEffort(thetaErr.x, this.angularVel.x, dyn.maxPosNm.x, dyn.maxNegNm.x, ix);
+        uCmd.y =
+          manualRoll !== 0
+            ? manualRoll
+            : computePdEffort(thetaErr.y, this.angularVel.y, dyn.maxPosNm.y, dyn.maxNegNm.y, iy);
+        uCmd.z =
+          manualYaw !== 0
+            ? manualYaw
+            : computePdEffort(thetaErr.z, this.angularVel.z, dyn.maxPosNm.z, dyn.maxNegNm.z, iz);
+      } else if (targetDirWorld) {
+        invShipQ.copy(this.shipQuat).invert();
+        tLocal.copy(targetDirWorld).applyQuaternion(invShipQ).normalize();
+        // Shortest body-frame rotation from ship nose (+Y) to target vector tLocal: (0,1,0) × tLocal = (tLocal.z, 0, -tLocal.x)
+        const cx = tLocal.z;
+        const cz = -tLocal.x;
+        const cMag = Math.hypot(cx, cz);
+        const phi = Math.atan2(cMag, tLocal.y);
+        if (cMag > 1e-5) {
+          thetaErr.set((cx / cMag) * phi, 0, (cz / cMag) * phi);
+        } else if (tLocal.y < 0) {
+          // Exactly 180° opposite: cleanly initiate pitch flip
+          thetaErr.set(Math.PI, 0, 0);
+        } else {
+          thetaErr.set(0, 0, 0);
+        }
+
+        uCmd.x = computePdEffort(thetaErr.x, this.angularVel.x, dyn.maxPosNm.x, dyn.maxNegNm.x, ix);
+        // Pilot can roll freely with Q/E even while SAS holds an orbital vector!
+        uCmd.y =
+          manualRoll !== 0
+            ? manualRoll
+            : computePdEffort(0, this.angularVel.y, dyn.maxPosNm.y, dyn.maxNegNm.y, iy);
+        uCmd.z = computePdEffort(thetaErr.z, this.angularVel.z, dyn.maxPosNm.z, dyn.maxNegNm.z, iz);
       }
 
-      const tThree = vec3DToThree(targetVec).normalize();
-      const targetQuat = new THREE.Quaternion().setFromUnitVectors(
-        new THREE.Vector3(0, 1, 0),
-        tThree
+      // 1. Pure internal reaction wheel torque from intact Aegis Bridges
+      tauCtrl.set(
+        uCmd.x * dyn.rwMaxNm.x,
+        uCmd.y * dyn.rwMaxNm.y,
+        uCmd.z * dyn.rwMaxNm.z
       );
 
-      const rcsTorqueNm = (this.baseAnalysis?.rcsTorqueKNm ?? 60) * 1000 * 4;
-      const aeroMag = aeroTorqueLocalNm.length();
-      const sasStrength = aeroMag > rcsTorqueNm ? Math.max(0.8, 4.5 * (rcsTorqueNm / aeroMag)) : 4.5;
-
-      this.shipQuat.slerp(targetQuat, Math.min(1, dtReal * sasStrength));
-      if (aeroMag > rcsTorqueNm * 0.4) {
-        const deflect = new THREE.Quaternion().setFromEuler(
-          new THREE.Euler(
-            aeroAlpha.x * dtReal * 0.35,
-            aeroAlpha.y * dtReal * 0.35,
-            aeroAlpha.z * dtReal * 0.35
-          )
-        );
-        this.shipQuat.multiply(deflect).normalize();
+      // 2. Placement-dependent RCS thruster torques: sum of (r_k - CoM) × F_{k,j} for every firing nozzle!
+      for (let i = 0; i < dyn.nozzles.length; i++) {
+        const nz = dyn.nozzles[i];
+        const fRef = nz.forceN * 0.25;
+        const tx = nz.tauNm.x;
+        const ty = nz.tauNm.y;
+        const tz = nz.tauNm.z;
+        const sx = Math.abs(tx) > 1e-3 ? Math.sign(tx) * (Math.abs(tx) / (Math.abs(tx) + fRef)) : 0;
+        const sy = Math.abs(ty) > 1e-3 ? Math.sign(ty) * (Math.abs(ty) / (Math.abs(ty) + fRef)) : 0;
+        const sz = Math.abs(tz) > 1e-3 ? Math.sign(tz) * (Math.abs(tz) / (Math.abs(tz) + fRef)) : 0;
+        const thr = Math.max(0, Math.min(1, uCmd.x * sx + uCmd.y * sy + uCmd.z * sz));
+        lastNozzleThrottles[i] = thr;
+        if (thr > 0.004) {
+          tauCtrl.addScaledVector(nz.tauNm, thr);
+        }
       }
-      this.angularVel.set(0, 0, 0);
+
+      // 3. Rigid-body Euler rotational dynamics: I·ω̇ + ω × (I·ω) = τ_ctrl + τ_aero
+      const wx = this.angularVel.x;
+      const wy = this.angularVel.y;
+      const wz = this.angularVel.z;
+      const netTx = tauCtrl.x + aeroTorqueLocalNm.x;
+      const netTy = tauCtrl.y + aeroTorqueLocalNm.y;
+      const netTz = tauCtrl.z + aeroTorqueLocalNm.z;
+
+      const ax = (netTx + (iy - iz) * wy * wz) / ix;
+      const ay = (netTy + (iz - ix) * wz * wx) / iy;
+      const az = (netTz + (ix - iy) * wx * wy) / iz;
+
+      this.angularVel.x = Math.max(-8, Math.min(8, wx + ax * h));
+      this.angularVel.y = Math.max(-8, Math.min(8, wy + ay * h));
+      this.angularVel.z = Math.max(-8, Math.min(8, wz + az * h));
+
+      const omegaMag = this.angularVel.length();
+      if (omegaMag > 1e-7) {
+        omegaAxis.copy(this.angularVel).divideScalar(omegaMag);
+        dq.setFromAxisAngle(omegaAxis, omegaMag * h);
+        this.shipQuat.multiply(dq).normalize();
+      }
+    }
+
+    // Update live 3D volumetric cold-gas RCS exhaust plumes on every active nozzle!
+    const showPuffs = !this.mapView && !this.destroyed;
+    for (let i = 0; i < dyn.nozzles.length; i++) {
+      const nz = dyn.nozzles[i];
+      const thr = lastNozzleThrottles[i];
+      if (showPuffs && thr > 0.015) {
+        const vis = Math.pow(thr, 0.52);
+        const jitter = 0.9 + 0.2 * Math.random();
+        const radScale = 0.55 + vis * 0.65;
+        const lenScale = (1.15 + vis * 4.1) * jitter;
+        nz.plumeGroup.visible = true;
+        nz.plumeGroup.scale.set(radScale, lenScale, radScale);
+        nz.plumeUniforms.uIntensity.value = Math.min(1.0, (0.38 + vis * 0.85) * jitter);
+        nz.plumeUniforms.uTime.value = totalTimeSec;
+      } else {
+        nz.plumeGroup.visible = false;
+        nz.plumeUniforms.uIntensity.value = 0;
+      }
     }
   }
 
@@ -4275,14 +4623,20 @@ export class FlightSceneController {
       this.vessel.root.quaternion.copy(this.shipQuat);
       this.vessel.root.updateMatrixWorld(true);
 
-      updateRadiatorMaterials(this.vessel.radiatorMaterials, this.coreTempK);
-      updateRadiatorMaterials(this.vessel.tpsMaterials, Math.min(1050, this.skinTempK * 0.65));
-
-      const intactEngineUids = new Set<string>();
+      // Strictly update radiator glow, TPS glow, and engine plumes ONLY on intact parts!
+      const intactRadMats: THREE.MeshStandardMaterial[] = [];
+      const intactTpsMats: THREE.MeshStandardMaterial[] = [];
+      const activePlumes: BuiltPartHandles['plumeGroups'] = [];
       for (const fp of this.vessel.flightParts) {
-        if (!fp.detached) intactEngineUids.add(fp.uid);
+        if (fp.detached) continue;
+        intactRadMats.push(...fp.radiatorMaterials);
+        intactTpsMats.push(...fp.tpsMaterials);
+        activePlumes.push(...fp.plumes);
       }
-      const activePlumes = this.vessel.plumes.filter((pl) => intactEngineUids.has(pl.uid));
+
+      updateRadiatorMaterials(intactRadMats, this.coreTempK);
+      updateRadiatorMaterials(intactTpsMats, Math.min(1050, this.skinTempK * 0.65));
+
       const altNowM = Math.max(0, vLen(this.pos) - CELESTIAL_BODIES[this.bodyId].radiusM);
       const atmoPressFrac = Math.min(1, sampleAtmosphere(this.bodyId, altNowM).pressurePa / 101325);
 

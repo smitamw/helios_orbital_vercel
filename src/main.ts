@@ -22,6 +22,7 @@ import { VabSceneController } from './scene/vabScene';
 import { analyzeVessel } from './simulation/engineering';
 import { BodyId, OrbitPresetId } from './simulation/orbital';
 import { NavballRenderer } from './ui/navball';
+import { TutorialController } from './ui/tutorial';
 import {
   FlightCameraMode,
   PaintSchemeId,
@@ -32,12 +33,41 @@ import {
   SasMode,
   ShieldMaterial,
   SpacecraftBlueprint,
+  SymmetryMode,
   TestEnvironmentId,
   VabGizmoMode,
   VesselAnalysis,
 } from './types';
 
 const STORAGE_KEY = 'helios_orbital_works_saved_craft_v1';
+const USER_BLUEPRINTS_KEY = 'helios_orbital_works_user_blueprints_v1';
+
+interface SavedUserBlueprint {
+  id: string;
+  name: string;
+  savedAt: number;
+  blueprint: SpacecraftBlueprint;
+}
+
+const BUILTIN_PRESET_LABELS: [string, string][] = [
+  ['ares-ntr', 'Ares-IV — Solid-Core NTR Mars Cruiser'],
+  ['vanguard-aerobrake', 'Vanguard-VII — Mars Aerocapture Liner (TPS)'],
+  ['hermes-winged', 'Hermes-X — Winged Aerobraker & Chute Lander'],
+  ['selene-lander', 'Selene-III — Heavy Surface Lander (Landing Legs)'],
+  ['helios-vasimr', 'Helios-IX — Megawatt VASIMR Deep-Space Liner'],
+  ['prometheus-gcntr', 'Prometheus — Gas-Core Lightbulb Torchship'],
+  ['artemis-methalox', 'Artemis-II — Methalox Cislunar Shuttle'],
+];
+
+const SAS_MODE_LABELS: Record<SasMode, string> = {
+  stability: 'STABILITY HOLD',
+  prograde: 'PROGRADE',
+  retrograde: 'RETROGRADE',
+  normal: 'NORMAL',
+  antinormal: 'ANTI-NORMAL',
+  radialOut: 'RADIAL OUT',
+  radialIn: 'RADIAL IN',
+};
 
 // ================= FORMATTERS =================
 function fmtDistM(m: number): string {
@@ -90,6 +120,8 @@ class HeliosApp {
   private vabScene: VabSceneController;
   private flightScene: FlightSceneController;
   private navball: NavballRenderer;
+  private tutorial!: TutorialController;
+  private preTutorialBlueprint: SpacecraftBlueprint | null = null;
   private planetLabelEls = new Map<
     BodyId,
     { wrap: HTMLElement; dot: HTMLElement; nameEl: HTMLElement; distEl: HTMLElement }
@@ -101,6 +133,8 @@ class HeliosApp {
 
   private activeCategory: PartCategory | 'all' = 'all';
   private symmetry: 1 | 2 | 3 | 4 = 2;
+  private symmetryMode: SymmetryMode = 'radial';
+  private userBlueprints: SavedUserBlueprint[] = [];
   private placingDefId: string | null = null;
   private placingRotDeg: [number, number, number] = [0, 0, 0];
   private selectedUid: string | null = null;
@@ -185,10 +219,28 @@ class HeliosApp {
     this.initPlanetLabelsDOM();
 
     this.bindUI();
+    this.userBlueprints = this.loadUserBlueprints();
+    this.renderBlueprintMenu();
     this.renderPartCatalog();
     this.syncCraftNameInput();
     this.refreshVab();
     this.vabScene.frameVessel();
+
+    this.tutorial = new TutorialController({
+      getMode: () => this.mode,
+      getBlueprint: () => this.blueprint,
+      getAnalysis: () => this.analysis,
+      getPlacingDefId: () => this.placingDefId,
+      startGuidedBuildCraft: () => this.startTutorialCraft(),
+      restorePreviousCraft: () => this.restorePreTutorialCraft(),
+      hasBackupCraft: () => this.preTutorialBlueprint !== null,
+      setCategory: (cat) => this.setActiveCategory(cat),
+      setSymmetry: (sym) => this.setSymmetryLevel(sym),
+      selectHabitatIfPresent: () => this.selectHabitatIfPresent(),
+      cancelPlacement: () => this.cancelPlacement(),
+      toast: (msg) => this.toast(msg),
+    });
+    this.tutorial.startIfFirstVisit();
 
     window.addEventListener('resize', this.onResize);
     window.addEventListener('keydown', this.onGlobalKeyDown);
@@ -209,6 +261,151 @@ class HeliosApp {
       // ignore corrupted storage
     }
     return cloneBlueprint(PRESET_BLUEPRINTS['ares-ntr']);
+  }
+
+  private loadUserBlueprints(): SavedUserBlueprint[] {
+    let list: SavedUserBlueprint[] = [];
+    try {
+      const raw = localStorage.getItem(USER_BLUEPRINTS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          list = parsed.filter(
+            (e): e is SavedUserBlueprint =>
+              Boolean(
+                e &&
+                  typeof e.id === 'string' &&
+                  typeof e.name === 'string' &&
+                  e.blueprint &&
+                  Array.isArray(e.blueprint.stack) &&
+                  e.blueprint.stack.length > 0
+              )
+          );
+        }
+      }
+    } catch {
+      list = [];
+    }
+
+    // One-time migration: if user previously saved a craft to single STORAGE_KEY, surface it in the Blueprint menu!
+    if (list.length === 0) {
+      try {
+        const legacyRaw = localStorage.getItem(STORAGE_KEY);
+        if (legacyRaw) {
+          const legacyBp = JSON.parse(legacyRaw) as SpacecraftBlueprint;
+          if (legacyBp && Array.isArray(legacyBp.stack) && legacyBp.stack.length > 0) {
+            list.push({
+              id: nextUid('usr'),
+              name: (legacyBp.name || 'Saved Spacecraft').trim(),
+              savedAt: Date.now(),
+              blueprint: cloneBlueprint(legacyBp),
+            });
+            this.persistUserBlueprints(list);
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    list.sort((a, b) => b.savedAt - a.savedAt);
+    return list;
+  }
+
+  private persistUserBlueprints(list: SavedUserBlueprint[]): void {
+    try {
+      localStorage.setItem(USER_BLUEPRINTS_KEY, JSON.stringify(list));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  private countCraftParts(bp: SpacecraftBlueprint): number {
+    return (
+      bp.stack.length +
+      bp.radials.reduce(
+        (acc, r) => acc + (r.placement === 'node' ? 1 : r.symmetryMode === 'mirror' ? 2 : r.symmetry),
+        0
+      )
+    );
+  }
+
+  private renderBlueprintMenu(): void {
+    const select = document.getElementById('preset-select') as HTMLSelectElement;
+    if (!select) return;
+    select.innerHTML = '';
+
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = 'Load Blueprint…';
+    select.appendChild(placeholder);
+
+    if (this.userBlueprints.length > 0) {
+      const userGroup = document.createElement('optgroup');
+      userGroup.label = 'My Saved Blueprints';
+      for (const entry of this.userBlueprints) {
+        const opt = document.createElement('option');
+        opt.value = `user:${entry.id}`;
+        const parts = this.countCraftParts(entry.blueprint);
+        opt.textContent = `★ ${entry.name} (${parts} parts)`;
+        userGroup.appendChild(opt);
+      }
+      select.appendChild(userGroup);
+    }
+
+    const builtinGroup = document.createElement('optgroup');
+    builtinGroup.label = 'Built-In Blueprints';
+    for (const [key, label] of BUILTIN_PRESET_LABELS) {
+      const opt = document.createElement('option');
+      opt.value = `preset:${key}`;
+      opt.textContent = label;
+      builtinGroup.appendChild(opt);
+    }
+    select.appendChild(builtinGroup);
+    select.value = '';
+  }
+
+  private saveCurrentCraftToLibrary(): void {
+    const cleanName = (this.blueprint.name || 'Untitled Spacecraft').trim();
+    this.blueprint.name = cleanName;
+    this.syncCraftNameInput();
+
+    const snapshot = cloneBlueprint(this.blueprint);
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
+    } catch {
+      // ignore
+    }
+
+    const existingIdx = this.userBlueprints.findIndex(
+      (b) => b.name.trim().toLowerCase() === cleanName.toLowerCase()
+    );
+    let updated = false;
+    if (existingIdx >= 0) {
+      this.userBlueprints[existingIdx] = {
+        ...this.userBlueprints[existingIdx],
+        name: cleanName,
+        savedAt: Date.now(),
+        blueprint: snapshot,
+      };
+      updated = true;
+    } else {
+      this.userBlueprints.unshift({
+        id: nextUid('usr'),
+        name: cleanName,
+        savedAt: Date.now(),
+        blueprint: snapshot,
+      });
+    }
+
+    this.userBlueprints.sort((a, b) => b.savedAt - a.savedAt);
+    this.persistUserBlueprints(this.userBlueprints);
+    this.renderBlueprintMenu();
+    this.toast(
+      updated
+        ? `Updated "${cleanName}" in My Saved Blueprints`
+        : `Saved "${cleanName}" to Blueprints menu`
+    );
   }
 
   private syncCraftNameInput(): void {
@@ -317,6 +514,7 @@ class HeliosApp {
       (Math.abs(placeRotation[0]) > 1e-3 ||
         Math.abs(placeRotation[1]) > 1e-3 ||
         Math.abs(placeRotation[2]) > 1e-3);
+    const isMirror = this.symmetryMode === 'mirror';
     const inst: PartInstance = {
       uid: nextUid('rad'),
       defId,
@@ -324,7 +522,8 @@ class HeliosApp {
       parentUid,
       radialHeightFrac: heightFrac,
       radialAngle: angle,
-      symmetry: this.symmetry,
+      symmetry: isMirror ? 2 : this.symmetry,
+      symmetryMode: isMirror ? 'mirror' : undefined,
       rotation: hasRot ? placeRotation : undefined,
       enabled: true,
       vasimrMode: def.engine?.variableIsp ? 0.5 : undefined,
@@ -333,7 +532,11 @@ class HeliosApp {
     this.selectedUid = inst.uid;
     this.cancelPlacement();
     this.refreshVab();
-    this.toast(`Mounted ${this.symmetry}× ${def.shortName}`);
+    this.toast(
+      isMirror
+        ? `Mounted 2× Bilateral Mirror ${def.shortName}`
+        : `Mounted ${this.symmetry}× ${def.shortName}`
+    );
   }
 
   private deleteSelectedPart(): void {
@@ -393,12 +596,13 @@ class HeliosApp {
     }
 
     this.placingDefId = defId;
-    this.vabScene.setPlacementMode(def, this.symmetry);
+    this.vabScene.setPlacementMode(def, this.symmetry, this.symmetryMode);
     this.refreshVab();
     this.renderPartCatalog();
 
     document.getElementById('placement-banner')!.classList.remove('hidden');
     this.updatePlacementBannerText();
+    this.tutorial?.onVabStateChange();
   }
 
   private updatePlacementBannerText(): void {
@@ -408,20 +612,113 @@ class HeliosApp {
     const bannerText = document.getElementById('placement-banner-text')!;
     const [rx, ry, rz] = this.placingRotDeg;
     const rotStr = `Rot ${rx}°/${ry}°/${rz}° (WASDQE 90° · Space reset)`;
+    const symLabel =
+      this.symmetryMode === 'mirror' ? '2× Bilateral Mirror' : `${this.symmetry}× radial`;
     if (def.attachMode === 'inline') {
       bannerText.textContent = `Placing ${def.shortName} — Click GREEN stack or CYAN sideways node · ${rotStr}`;
     } else if (def.attachMode === 'radial') {
-      bannerText.textContent = `Placing ${this.symmetry}× ${def.shortName} — Click hull surface · ${rotStr}`;
+      bannerText.textContent = `Placing ${symLabel} ${def.shortName} — Click hull surface · ${rotStr}`;
     } else {
-      bannerText.textContent = `Placing ${def.shortName} — Click node (stack/sideways) or hull (${this.symmetry}× radial) · ${rotStr}`;
+      bannerText.textContent = `Placing ${def.shortName} — Click node (stack/sideways) or hull (${symLabel}) · ${rotStr}`;
     }
   }
 
   private cancelPlacement(): void {
+    const wasPlacing = this.placingDefId !== null;
     this.placingDefId = null;
-    this.vabScene.setPlacementMode(null, this.symmetry);
+    this.vabScene.setPlacementMode(null, this.symmetry, this.symmetryMode);
     document.getElementById('placement-banner')!.classList.add('hidden');
     this.renderPartCatalog();
+    if (wasPlacing) {
+      this.tutorial?.onVabStateChange();
+    }
+  }
+
+  private setActiveCategory(cat: PartCategory | 'all'): void {
+    this.activeCategory = cat;
+    document.querySelectorAll('.cat-tab').forEach((t) => {
+      t.classList.toggle('active', ((t as HTMLElement).dataset.cat || 'all') === cat);
+    });
+    this.renderPartCatalog();
+  }
+
+  private setSymmetryLevel(sym: 1 | 2 | 3 | 4, mode: SymmetryMode = 'radial'): void {
+    this.symmetryMode = mode;
+    this.symmetry = mode === 'mirror' ? 2 : sym;
+    document.querySelectorAll('#parts-panel .sym-btn').forEach((b) => {
+      const el = b as HTMLElement;
+      const btnMode = (el.dataset.symMode as SymmetryMode) || 'radial';
+      const btnSym = Number(el.dataset.sym);
+      const isMatch =
+        mode === 'mirror'
+          ? btnMode === 'mirror'
+          : btnMode === 'radial' && btnSym === this.symmetry;
+      el.classList.toggle('active', isMatch);
+    });
+    if (this.placingDefId) {
+      this.startPlacement(this.placingDefId);
+    }
+  }
+
+  private selectHabitatIfPresent(): void {
+    const hab = this.blueprint.stack.find((p) => p.defId === 'hab-custom');
+    const targetUid = hab ? hab.uid : this.blueprint.stack[0]?.uid ?? null;
+    if (targetUid && this.selectedUid !== targetUid) {
+      this.selectedUid = targetUid;
+      this.refreshVab();
+    }
+  }
+
+  private startTutorialCraft(): void {
+    this.preTutorialBlueprint = cloneBlueprint(this.blueprint);
+    if (this.mode === 'flight') {
+      this.toggleMode();
+    }
+    const habUid = nextUid('hab');
+    this.blueprint = {
+      name: 'Helios Trainer-I',
+      stack: [
+        { uid: nextUid('cmd'), defId: 'cmd-bridge', placement: 'stack', symmetry: 1, enabled: true },
+        {
+          uid: habUid,
+          defId: 'hab-custom',
+          placement: 'stack',
+          symmetry: 1,
+          enabled: true,
+          habConfig: {
+            floors: 2,
+            diameter: 4.5,
+            shieldingGcm2: 20,
+            shieldMaterial: 'polyethylene',
+          },
+        },
+      ],
+      radials: [],
+    };
+    this.selectedUid = habUid;
+    this.syncCraftNameInput();
+    this.cancelPlacement();
+    this.refreshVab();
+    this.vabScene.frameVessel();
+    this.toast('Prepared starter hull: Helios Trainer-I');
+  }
+
+  private restorePreTutorialCraft(): boolean {
+    if (!this.preTutorialBlueprint) return false;
+    const restored = cloneBlueprint(this.preTutorialBlueprint);
+    this.preTutorialBlueprint = null;
+    this.blueprint = restored;
+    if (this.mode === 'flight') {
+      this.toggleMode();
+    }
+    const hab = this.blueprint.stack.find((p) => p.defId === 'hab-custom');
+    this.selectedUid = hab ? hab.uid : this.blueprint.stack[0]?.uid ?? null;
+    this.syncCraftNameInput();
+    this.cancelPlacement();
+    this.refreshVab();
+    this.vabScene.frameVessel();
+    this.toast(`Restored previous spacecraft: ${this.blueprint.name}`);
+    return true;
   }
 
   private setGizmoMode(mode: VabGizmoMode): void {
@@ -465,6 +762,7 @@ class HeliosApp {
     this.renderEngineeringPanel();
     this.renderSelectedPartInspector();
     this.renderManifest();
+    this.tutorial?.onVabStateChange();
   }
 
   // ================= UI RENDERING =================
@@ -479,6 +777,7 @@ class HeliosApp {
     for (const def of filtered) {
       const card = document.createElement('div');
       card.className = 'part-card' + (this.placingDefId === def.id ? ' active-place' : '');
+      card.dataset.partId = def.id;
 
       const badgeClass = def.customizableHabitat
         ? 'badge-custom'
@@ -569,6 +868,12 @@ class HeliosApp {
       if (def.hasSideAttachPorts) {
         pills.push(`<span class="spec-pill good">+4 Side Nodes</span>`);
       }
+      if (def.reactionWheelTorqueKNm) {
+        pills.push(`<span class="spec-pill good">⚙ ${def.reactionWheelTorqueKNm[0]} kN·m RW</span>`);
+      }
+      if (def.rcsForceKN) {
+        pills.push(`<span class="spec-pill good">✦ ${def.rcsForceKN} kN RCS</span>`);
+      }
 
       card.innerHTML = `
         <div class="part-card-top">
@@ -597,6 +902,7 @@ class HeliosApp {
 
       list.appendChild(card);
     }
+    this.tutorial?.syncHighlight();
   }
 
   private renderSelectedPartInspector(): void {
@@ -619,7 +925,9 @@ class HeliosApp {
 
     section.classList.remove('hidden');
     titleEl.textContent =
-      inst.placement === 'radial' && inst.symmetry > 1
+      inst.placement === 'radial' && inst.symmetryMode === 'mirror'
+        ? `2× MIRROR ${def.shortName.toUpperCase()}`
+        : inst.placement === 'radial' && inst.symmetry > 1
         ? `${inst.symmetry}× ${def.shortName.toUpperCase()}`
         : def.shortName.toUpperCase();
 
@@ -711,6 +1019,7 @@ class HeliosApp {
       box.querySelector('#btn-hab-cutaway-quick')!.addEventListener('click', () => {
         this.cutaway = !this.cutaway;
         document.getElementById('btn-cutaway')!.classList.toggle('active', this.cutaway);
+        this.tutorial?.notifyHabCustomized();
         this.refreshVab();
       });
 
@@ -720,6 +1029,7 @@ class HeliosApp {
         cfg.shieldingGcm2 = Number((box.querySelector('#hab-inp-shield') as HTMLInputElement).value);
         cfg.shieldMaterial = (box.querySelector('#hab-inp-mat') as HTMLSelectElement)
           .value as ShieldMaterial;
+        this.tutorial?.notifyHabCustomized();
         this.refreshVab();
       };
 
@@ -758,27 +1068,31 @@ class HeliosApp {
       });
     }
 
-    // 3. Radial Mount Adjustments (Symmetry, Height along parent, Angle)
+    // 3. Radial Mount Adjustments (Symmetry, Bilateral Mirror, Height along parent, Angle)
     if (inst.placement === 'radial') {
       const wrap = document.createElement('div');
       wrap.className = 'hab-config-box';
+      const isMirror = inst.symmetryMode === 'mirror';
       const deg = Math.round((((inst.radialAngle ?? 0) * 180) / Math.PI + 360) % 360);
       wrap.innerHTML = `
         <div class="hab-config-title"><span>RADIAL MOUNT GEOMETRY</span></div>
         <div class="slider-group">
           <div class="slider-head">
-            <span>Symmetry Count</span>
-            <strong>${inst.symmetry}×</strong>
+            <span>Symmetry Mode</span>
+            <strong>${isMirror ? '2× Mirror (Bilateral)' : `${inst.symmetry}× Radial`}</strong>
           </div>
           <div class="symmetry-control">
             ${([1, 2, 3, 4] as const)
               .map(
                 (n) =>
                   `<button class="sym-btn ${
-                    inst.symmetry === n ? 'active' : ''
-                  }" data-sel-sym="${n}">${n}×</button>`
+                    !isMirror && inst.symmetry === n ? 'active' : ''
+                  }" data-sel-sym="${n}" data-sel-sym-mode="radial">${n}×</button>`
               )
               .join('')}
+            <button class="sym-btn sym-mirror-btn ${
+              isMirror ? 'active' : ''
+            }" data-sel-sym="2" data-sel-sym-mode="mirror" title="Bilateral Left/Right Mirror Symmetry (for spaceplane wings)">⇄ Mirror</button>
           </div>
         </div>
         <div class="slider-group">
@@ -801,7 +1115,15 @@ class HeliosApp {
       bodyEl.appendChild(wrap);
       wrap.querySelectorAll('[data-sel-sym]').forEach((btn) => {
         btn.addEventListener('click', () => {
-          inst.symmetry = Number((btn as HTMLElement).dataset.selSym) as 1 | 2 | 3 | 4;
+          const el = btn as HTMLElement;
+          const mode = (el.dataset.selSymMode as SymmetryMode) || 'radial';
+          if (mode === 'mirror') {
+            inst.symmetry = 2;
+            inst.symmetryMode = 'mirror';
+          } else {
+            inst.symmetry = Number(el.dataset.selSym) as 1 | 2 | 3 | 4;
+            inst.symmetryMode = undefined;
+          }
           this.refreshVab();
         });
       });
@@ -1005,6 +1327,26 @@ class HeliosApp {
       2
     )} · Nuclear: ${a.nuclearDoseMSvDay.toFixed(2)} mSv/d (Shield ${a.bestShieldAttenuation.toFixed(0)}×)`;
 
+    // Attitude Control Authority Bar (Aegis Bridge Reaction Wheels + Placement-Dependent RCS Thrusters)
+    const ctrlSummary = document.getElementById('stat-ctrl-summary')!;
+    const ctrlBar = document.getElementById('bar-ctrl')!;
+    const ctrlDetail = document.getElementById('stat-ctrl-detail')!;
+    const [pDeg, rDeg, yDeg] = a.maxAngAccelDegS2;
+    const minPY = Math.min(pDeg, yDeg);
+    const ctrlNone = a.controlTorqueKNm[0] <= 0.1 && a.controlTorqueKNm[1] <= 0.1 && a.controlTorqueKNm[2] <= 0.1;
+    const ctrlSluggish = !ctrlNone && minPY < 2.5;
+    ctrlSummary.textContent = ctrlNone
+      ? 'NONE (0°/s²)'
+      : `P ${pDeg.toFixed(1)} · Y ${yDeg.toFixed(1)} · R ${rDeg.toFixed(0)}°/s²`;
+    ctrlSummary.className =
+      'sub-value ' + (ctrlNone ? 'accent-red' : ctrlSluggish ? 'accent-amber' : 'accent-cyan');
+    ctrlBar.style.width = `${ctrlNone ? 0 : Math.min(100, (Math.log10(minPY + 1) / 1.55) * 100)}%`;
+    ctrlBar.className =
+      'progress-fill ' + (ctrlNone ? 'fill-red' : ctrlSluggish ? 'fill-amber' : 'fill-cyan');
+    const rwPY = Math.round(0.5 * (a.reactionWheelTorqueKNm[0] + a.reactionWheelTorqueKNm[2]));
+    const rcsPY = Math.round(0.5 * (a.rcsAxisTorqueKNm[0] + a.rcsAxisTorqueKNm[2]));
+    ctrlDetail.textContent = `RW: ${rwPY.toLocaleString()} kN·m · RCS: ${rcsPY.toLocaleString()} kN·m`;
+
     // CoM / CoP Stability Legend Pill
     const legendEl = document.getElementById('vab-com-cop-legend');
     if (legendEl) {
@@ -1059,7 +1401,7 @@ class HeliosApp {
       if (def.customizableHabitat && inst.habConfig) {
         extra = `${inst.habConfig.floors}F · ${inst.habConfig.diameter}m · ${inst.habConfig.shieldingGcm2} g/cm²`;
       } else if (inst.placement === 'radial') {
-        extra = `${inst.symmetry}× Radial`;
+        extra = inst.symmetryMode === 'mirror' ? '2× Mirror' : `${inst.symmetry}× Radial`;
       } else if (inst.placement === 'node') {
         extra = 'Side Node';
       } else {
@@ -1110,6 +1452,7 @@ class HeliosApp {
 
       this.initFlightControlsUI();
       this.toast(`Launched ${this.blueprint.name} into 450 km Low Earth Orbit!`);
+      this.tutorial?.onModeChanged('flight');
     } else {
       this.mode = 'vab';
       this.flightScene.setActive(false);
@@ -1122,6 +1465,7 @@ class HeliosApp {
       document.getElementById('btn-toggle-mode-label')!.textContent = 'LAUNCH TO ORBIT';
 
       this.refreshVab();
+      this.tutorial?.onModeChanged('vab');
     }
   }
 
@@ -1373,10 +1717,14 @@ class HeliosApp {
     document.getElementById('flt-warp-val')!.textContent =
       t.timeWarp >= 1000 ? `${t.timeWarp / 1000}k×` : `${t.timeWarp}×`;
     document.getElementById('flt-met')!.textContent = fmtMet(t.metSec);
-    document.getElementById('flt-att-mode')!.textContent = t.sasMode.toUpperCase();
 
-    document.querySelectorAll('.sas-btn').forEach((b) => {
-      b.classList.toggle('active', (b as HTMLElement).dataset.sas === t.sasMode);
+    const sasPanel = document.getElementById('sas-nav-panel')!;
+    sasPanel.classList.toggle('sas-on', t.sasEnabled);
+    sasPanel.classList.toggle('sas-off', !t.sasEnabled);
+    document.getElementById('btn-sas-toggle')!.classList.toggle('active', t.sasEnabled);
+
+    document.querySelectorAll('.sas-icon-btn').forEach((b) => {
+      b.classList.toggle('active', t.sasEnabled && (b as HTMLElement).dataset.sas === t.sasMode);
     });
     document.querySelectorAll('.warp-btn').forEach((b) => {
       b.classList.toggle('active', Number((b as HTMLElement).dataset.warp) === t.timeWarp);
@@ -1438,24 +1786,35 @@ class HeliosApp {
 
     const presetSelect = document.getElementById('preset-select') as HTMLSelectElement;
     presetSelect.addEventListener('change', () => {
-      const key = presetSelect.value;
-      if (!key || !PRESET_BLUEPRINTS[key]) return;
-      this.blueprint = cloneBlueprint(PRESET_BLUEPRINTS[key]);
+      const val = presetSelect.value;
+      if (!val) return;
+      let loaded: SpacecraftBlueprint | null = null;
+      if (val.startsWith('user:')) {
+        const id = val.slice(5);
+        const found = this.userBlueprints.find((b) => b.id === id);
+        if (found) loaded = cloneBlueprint(found.blueprint);
+      } else {
+        const key = val.startsWith('preset:') ? val.slice(7) : val;
+        if (PRESET_BLUEPRINTS[key]) loaded = cloneBlueprint(PRESET_BLUEPRINTS[key]);
+      }
+      presetSelect.value = '';
+      if (!loaded) return;
+
+      this.blueprint = loaded;
       const hab = this.blueprint.stack.find((p) => p.defId === 'hab-custom');
       this.selectedUid = hab ? hab.uid : this.blueprint.stack[0]?.uid ?? null;
-      presetSelect.value = '';
       this.syncCraftNameInput();
       if (this.mode === 'flight') {
         this.toggleMode(); // return to VAB cleanly so user sees the newly loaded blueprint
       }
+      this.cancelPlacement();
       this.refreshVab();
       this.vabScene.frameVessel();
       this.toast(`Loaded blueprint: ${this.blueprint.name}`);
     });
 
     document.getElementById('btn-save-craft')!.addEventListener('click', () => {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(this.blueprint));
-      this.toast(`Saved "${this.blueprint.name}" to browser storage`);
+      this.saveCurrentCraftToLibrary();
     });
 
     // Craft Save Code Export & Import Modal
@@ -1610,22 +1969,22 @@ class HeliosApp {
     // VAB Categories & Symmetry
     document.querySelectorAll('.cat-tab').forEach((tab) => {
       tab.addEventListener('click', () => {
-        document.querySelectorAll('.cat-tab').forEach((t) => t.classList.remove('active'));
-        tab.classList.add('active');
-        this.activeCategory = ((tab as HTMLElement).dataset.cat as PartCategory | 'all') || 'all';
-        this.renderPartCatalog();
+        const cat = ((tab as HTMLElement).dataset.cat as PartCategory | 'all') || 'all';
+        this.setActiveCategory(cat);
       });
     });
 
     document.querySelectorAll('#parts-panel .sym-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
-        document.querySelectorAll('#parts-panel .sym-btn').forEach((b) => b.classList.remove('active'));
-        btn.classList.add('active');
-        this.symmetry = Number((btn as HTMLElement).dataset.sym) as 1 | 2 | 3 | 4;
-        if (this.placingDefId) {
-          this.startPlacement(this.placingDefId);
-        }
+        const el = btn as HTMLElement;
+        const sym = Number(el.dataset.sym) as 1 | 2 | 3 | 4;
+        const mode = (el.dataset.symMode as SymmetryMode) || 'radial';
+        this.setSymmetryLevel(sym, mode);
       });
+    });
+
+    document.getElementById('btn-start-tutorial')!.addEventListener('click', () => {
+      this.tutorial.start();
     });
 
     // VAB Gizmo Mode Toolbar Buttons (Select / Offset / Rotate)
@@ -1641,6 +2000,7 @@ class HeliosApp {
     document.getElementById('btn-cutaway')!.addEventListener('click', (e) => {
       this.cutaway = !this.cutaway;
       (e.currentTarget as HTMLElement).classList.toggle('active', this.cutaway);
+      this.tutorial?.notifyHabCustomized();
       this.refreshVab();
     });
 
@@ -1687,12 +2047,24 @@ class HeliosApp {
       this.flightScene.setThrottle(1);
     });
 
-    document.querySelectorAll('.sas-btn').forEach((btn) => {
+    document.getElementById('btn-sas-toggle')!.addEventListener('click', () => {
+      this.flightScene.toggleSas();
+    });
+
+    document.querySelectorAll('.sas-icon-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         const sas = (btn as HTMLElement).dataset.sas as SasMode;
         this.flightScene.setSasMode(sas);
       });
     });
+
+    this.flightScene.onSasChange = (enabled, mode) => {
+      this.toast(
+        enabled
+          ? `SAS: ON — ${SAS_MODE_LABELS[mode]}`
+          : 'SAS: OFF — Free Manual Rotation (press T to re-engage)'
+      );
+    };
 
     document.querySelectorAll('.warp-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -1922,9 +2294,12 @@ class HeliosApp {
       const navState = this.flightScene.getNavballState();
       if (navState) this.navball.render(navState);
       this.renderPlanetLabels(this.flightScene.getCelestialLabels());
-      if (tel && (tel.destroyed || elapsed - this.lastHudUpdate > 0.08)) {
-        this.lastHudUpdate = elapsed;
-        this.renderFlightHUD(tel);
+      if (tel) {
+        this.tutorial?.onFlightTelemetry(tel, dt);
+        if (tel.destroyed || elapsed - this.lastHudUpdate > 0.08) {
+          this.lastHudUpdate = elapsed;
+          this.renderFlightHUD(tel);
+        }
       }
     }
   };

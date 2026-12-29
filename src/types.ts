@@ -8,6 +8,8 @@ export type PartCategory =
 
 export type AttachMode = 'inline' | 'radial' | 'both';
 
+export type SymmetryMode = 'radial' | 'mirror';
+
 export type PropellantType = 'lh2' | 'methalox' | 'argon' | 'xenon';
 
 export type ShieldMaterial = 'polyethylene' | 'water' | 'regolith' | 'tungsten';
@@ -174,7 +176,11 @@ export interface PartDefinition {
   baseHeatKW?: number;
   /** Base habitat ambient radiation shielding (g/cm²) */
   baseShieldingGcm2?: number;
-  /** Attitude control torque in kN·m */
+  /** Internal reaction wheel torque [pitch, roll, yaw] in kN·m (pure internal couple, placement-independent) */
+  reactionWheelTorqueKNm?: [number, number, number];
+  /** RCS thruster force per directional nozzle in kN (torque = r × F around live Center of Mass) */
+  rcsForceKN?: number;
+  /** Legacy attitude control torque summary in kN·m */
   rcsTorqueKNm?: number;
   /** Whether this part uses CustomHabitatConfig */
   customizableHabitat?: boolean;
@@ -211,6 +217,8 @@ export interface PartInstance {
   radialAngle?: number;
   /** Radial symmetry multiplicity (1, 2, 3, or 4) */
   symmetry: 1 | 2 | 3 | 4;
+  /** Radial attachment symmetry style: rotational around Y ('radial') or bilateral left/right mirror ('mirror') */
+  symmetryMode?: SymmetryMode;
   /** Custom fine-tuned local offset [x, y, z] in meters from VAB offset gizmo */
   offset?: [number, number, number];
   /** Custom fine-tuned local Euler rotation [rx, ry, rz] in radians from VAB rotate gizmo */
@@ -341,6 +349,16 @@ export interface VesselAnalysis {
   centerOfPressure: [number, number, number];
   /** Static stability margin (CoM.y - CoP.y): positive means CoP is aft of CoM (nose-first stable!) */
   aeroStaticMarginM: number;
+  /** Principal moments of inertia [Ix (pitch), Iy (roll), Iz (yaw)] around CoM in kg·m² */
+  inertiaKgM2: [number, number, number];
+  /** Total reaction wheel torque [pitch, roll, yaw] from Aegis Bridges in kN·m */
+  reactionWheelTorqueKNm: [number, number, number];
+  /** Placement-dependent RCS thruster torque [pitch, roll, yaw] around CoM in kN·m */
+  rcsAxisTorqueKNm: [number, number, number];
+  /** Combined control torque [pitch, roll, yaw] in kN·m */
+  controlTorqueKNm: [number, number, number];
+  /** Max rotational angular acceleration [pitch, roll, yaw] in deg/s² */
+  maxAngAccelDegS2: [number, number, number];
   rcsTorqueKNm: number;
   partCount: number;
   hasCommand: boolean;
@@ -368,11 +386,12 @@ export interface VesselAnalysis {
 }
 
 export type SasMode =
+  | 'stability'
   | 'prograde'
   | 'retrograde'
   | 'normal'
   | 'antinormal'
   | 'radialOut'
-  | 'manual';
+  | 'radialIn';
 
 export type FlightCameraMode = 'auto' | 'free' | 'orbital' | 'locked';

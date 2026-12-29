@@ -28,15 +28,8 @@
 
         <div class="craft-name-wrap">
           <input id="craft-name-input" type="text" value="Ares-IV NTR Mars Cruiser" spellcheck="false" />
-          <select id="preset-select" title="Load Preset Spacecraft">
+          <select id="preset-select" title="Load Saved or Built-In Spacecraft Blueprint">
             <option value="">Load Blueprint…</option>
-            <option value="ares-ntr">Ares-IV — Solid-Core NTR Mars Cruiser</option>
-            <option value="vanguard-aerobrake">Vanguard-VII — Mars Aerocapture Liner (TPS)</option>
-            <option value="hermes-winged">Hermes-X — Winged Aerobraker &amp; Chute Lander</option>
-            <option value="selene-lander">Selene-III — Heavy Surface Lander (Landing Legs)</option>
-            <option value="helios-vasimr">Helios-IX — Megawatt VASIMR Deep-Space Liner</option>
-            <option value="prometheus-gcntr">Prometheus — Gas-Core Lightbulb Torchship</option>
-            <option value="artemis-methalox">Artemis-II — Methalox Cislunar Shuttle</option>
           </select>
         </div>
 
@@ -58,12 +51,13 @@
         <aside id="parts-panel" class="panel">
           <div class="panel-header">
             <span class="panel-title">SPACECRAFT PARTS</span>
-            <div class="symmetry-control" title="Radial attachment symmetry">
+            <div class="symmetry-control" title="Radial (1×–4×) or Bilateral Mirror (⇄) attachment symmetry">
               <span class="sym-label">SYM</span>
-              <button class="sym-btn" data-sym="1">1×</button>
-              <button class="sym-btn active" data-sym="2">2×</button>
-              <button class="sym-btn" data-sym="3">3×</button>
-              <button class="sym-btn" data-sym="4">4×</button>
+              <button class="sym-btn" data-sym="1" data-sym-mode="radial" title="1× Single">1×</button>
+              <button class="sym-btn active" data-sym="2" data-sym-mode="radial" title="2× Radial Symmetry">2×</button>
+              <button class="sym-btn" data-sym="3" data-sym-mode="radial" title="3× Radial Symmetry">3×</button>
+              <button class="sym-btn" data-sym="4" data-sym-mode="radial" title="4× Radial Symmetry">4×</button>
+              <button class="sym-btn sym-mirror-btn" data-sym="2" data-sym-mode="mirror" title="Bilateral Mirror Symmetry (2× Left/Right — ideal for spaceplane wings)">⇄</button>
             </div>
           </div>
 
@@ -83,6 +77,11 @@
             <div><kbd>Click</kbd> part → green/cyan node (stack/sideways) or hull (radial)</div>
             <div><kbd>WASDQE</kbd> 90° place rotate · <kbd>1</kbd>/<kbd>2</kbd>/<kbd>3</kbd> Gizmos (<kbd>Shift</kbd> 5° snap)</div>
             <div><kbd>Left-Drag</kbd> pan · <kbd>Right-Drag</kbd> rotate · <kbd>Scroll</kbd> zoom · <kbd>U</kbd> UI</div>
+            <div class="vab-tips-actions">
+              <button id="btn-start-tutorial" type="button" class="btn btn-sm btn-tutorial" title="Start interactive VAB &amp; Flight walkthrough">
+                <span>✦</span> Tutorial
+              </button>
+            </div>
           </div>
         </aside>
 
@@ -219,6 +218,18 @@
                 <div id="bar-rad" class="progress-fill fill-green" style="width: 0%"></div>
               </div>
               <div id="stat-rad-detail" class="sub-detail">Ambient: 0.00 · Nuclear: 0.00 mSv/day</div>
+            </div>
+
+            <!-- Attitude Control Authority Bar -->
+            <div class="subsystem-card">
+              <div class="sub-header">
+                <span class="sub-title">◎ ATTITUDE CONTROL</span>
+                <span id="stat-ctrl-summary" class="sub-value">0.0°/s²</span>
+              </div>
+              <div class="progress-track">
+                <div id="bar-ctrl" class="progress-fill fill-cyan" style="width: 0%"></div>
+              </div>
+              <div id="stat-ctrl-detail" class="sub-detail">RW: 0 kN·m · RCS: 0 kN·m</div>
             </div>
 
             <!-- Warnings & Advisories -->
@@ -413,37 +424,135 @@
             </div>
           </div>
 
-          <!-- Attitude / SAS Autopilot -->
-          <div class="control-block sas-block">
-            <div class="ctrl-header">
-              <span>ATTITUDE GUIDANCE (SAS)</span>
-              <span id="flt-att-mode" class="accent-cyan">PROGRADE</span>
+          <!-- KSP-Style 7-Icon SAS Panel (Left of Navball) + Interactive 3D Navball -->
+          <div class="control-block navball-sas-block">
+            <div id="sas-nav-panel" class="sas-nav-panel sas-on" title="SAS Attitude Guidance (Toggle On/Off with T)">
+              <button
+                id="btn-sas-toggle"
+                type="button"
+                class="sas-toggle-btn active"
+                title="Toggle SAS Stability &amp; Guidance On/Off (T)"
+              >
+                <span class="sas-led"></span>
+                <span>SAS</span>
+                <kbd>T</kbd>
+              </button>
+              <div class="sas-icon-grid">
+                <button
+                  type="button"
+                  class="sas-icon-btn sas-span-2 sas-color-stability"
+                  data-sas="stability"
+                  title="Stability Assist — Hold current attitude &amp; damp rotation"
+                >
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <circle cx="12" cy="12" r="5.5" fill="none" stroke="currentColor" stroke-width="2" />
+                    <line x1="2.5" y1="12" x2="7.5" y2="12" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                    <line x1="16.5" y1="12" x2="21.5" y2="12" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                    <line x1="12" y1="3" x2="12" y2="6.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                    <line x1="12" y1="17.5" x2="12" y2="21" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                    <circle cx="12" cy="12" r="1.6" fill="currentColor" />
+                  </svg>
+                  <span class="sas-hold-lbl">HOLD</span>
+                </button>
+                <button
+                  type="button"
+                  class="sas-icon-btn sas-color-prograde active"
+                  data-sas="prograde"
+                  title="Prograde — Point along velocity vector"
+                >
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <circle cx="12" cy="12" r="5.2" fill="none" stroke="currentColor" stroke-width="2" />
+                    <line x1="12" y1="6.8" x2="12" y2="2.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                    <line x1="6.8" y1="12" x2="2.5" y2="12" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                    <line x1="17.2" y1="12" x2="21.5" y2="12" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                    <circle cx="12" cy="12" r="1.7" fill="currentColor" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  class="sas-icon-btn sas-color-prograde"
+                  data-sas="retrograde"
+                  title="Retrograde — Point opposite velocity vector"
+                >
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <circle cx="12" cy="12" r="5.2" fill="none" stroke="currentColor" stroke-width="2" />
+                    <line x1="9" y1="9" x2="15" y2="15" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+                    <line x1="15" y1="9" x2="9" y2="15" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+                    <line x1="12" y1="6.8" x2="12" y2="2.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                    <line x1="16.5" y1="14.6" x2="20.2" y2="16.8" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                    <line x1="7.5" y1="14.6" x2="3.8" y2="16.8" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  class="sas-icon-btn sas-color-normal"
+                  data-sas="normal"
+                  title="Normal — Increase orbital inclination (+Normal)"
+                >
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <polygon points="12,3.5 20,18.5 4,18.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" />
+                    <circle cx="12" cy="13.5" r="1.8" fill="currentColor" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  class="sas-icon-btn sas-color-normal"
+                  data-sas="antinormal"
+                  title="Anti-Normal — Decrease orbital inclination (-Normal)"
+                >
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <polygon points="12,19 19.2,6.5 4.8,6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" />
+                    <line x1="12" y1="19" x2="12" y2="22" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                    <line x1="19.2" y1="6.5" x2="21.6" y2="4.8" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                    <line x1="4.8" y1="6.5" x2="2.4" y2="4.8" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  class="sas-icon-btn sas-color-radial"
+                  data-sas="radialOut"
+                  title="Radial Out — Point directly away from body center"
+                >
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <circle cx="12" cy="12" r="5" fill="none" stroke="currentColor" stroke-width="2" />
+                    <line x1="8.5" y1="8.5" x2="4.2" y2="4.2" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                    <line x1="15.5" y1="8.5" x2="19.8" y2="4.2" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                    <line x1="8.5" y1="15.5" x2="4.2" y2="19.8" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                    <line x1="15.5" y1="15.5" x2="19.8" y2="19.8" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  class="sas-icon-btn sas-color-radial"
+                  data-sas="radialIn"
+                  title="Radial In — Point directly toward body center"
+                >
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <circle cx="12" cy="12" r="6.8" fill="none" stroke="currentColor" stroke-width="2" />
+                    <line x1="7.3" y1="7.3" x2="10.1" y2="10.1" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                    <line x1="16.7" y1="7.3" x2="13.9" y2="10.1" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                    <line x1="7.3" y1="16.7" x2="10.1" y2="13.9" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                    <line x1="16.7" y1="16.7" x2="13.9" y2="13.9" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                  </svg>
+                </button>
+              </div>
             </div>
-            <div class="sas-grid">
-              <button class="sas-btn active" data-sas="prograde" title="Point along orbital velocity">PROGRADE</button>
-              <button class="sas-btn" data-sas="retrograde" title="Point opposite orbital velocity">RETRO</button>
-              <button class="sas-btn" data-sas="normal" title="Change inclination (+Normal)">NORMAL</button>
-              <button class="sas-btn" data-sas="antinormal" title="Change inclination (-Normal)">ANTI-NRM</button>
-              <button class="sas-btn" data-sas="radialOut" title="Point away from body">RAD OUT</button>
-              <button class="sas-btn" data-sas="manual" title="Manual WASD / QE RCS control">MANUAL</button>
-            </div>
-          </div>
 
-          <!-- Interactive 3D KSP-Style Attitude & Orbital Navball -->
-          <div class="control-block navball-block" title="3D Artificial Horizon & Orbital Markers (Green: Pro/Retro · Magenta: Normal · Cyan: Radial)">
-            <button
-              id="btn-navball-vel-mode"
-              type="button"
-              class="navball-top-pill navball-vel-btn"
-              title="Click to switch between Orbital (ORB) and Surface (SRF) velocity readout"
-            >
-              <span id="navball-vel-tag" class="navball-tag">ORB</span>
-              <strong id="navball-speed">7.64 km/s</strong>
-            </button>
-            <canvas id="flight-navball" class="navball-canvas"></canvas>
-            <div class="navball-bottom-pill">
-              <span>HDG <strong id="navball-hdg">090°</strong></span>
-              <span>PIT <strong id="navball-pit">+00°</strong></span>
+            <div class="navball-wrap" title="3D Artificial Horizon &amp; Orbital Markers (Green: Pro/Retro · Magenta: Normal · Cyan: Radial)">
+              <button
+                id="btn-navball-vel-mode"
+                type="button"
+                class="navball-top-pill navball-vel-btn"
+                title="Click to switch between Orbital (ORB) and Surface (SRF) velocity readout"
+              >
+                <span id="navball-vel-tag" class="navball-tag">ORB</span>
+                <strong id="navball-speed">7.64 km/s</strong>
+              </button>
+              <canvas id="flight-navball" class="navball-canvas"></canvas>
+              <div class="navball-bottom-pill">
+                <span>HDG <strong id="navball-hdg">090°</strong></span>
+                <span>PIT <strong id="navball-pit">+00°</strong></span>
+              </div>
             </div>
           </div>
 
@@ -549,6 +658,32 @@
               <button id="btn-paste-save-code" class="btn btn-ghost">Paste Clipboard</button>
             </div>
           </div>
+        </div>
+      </div>
+
+      <!-- Interactive VAB & Flight Tutorial Guide -->
+      <div id="tutorial-card" class="panel tutorial-card mode-vab hidden" role="dialog" aria-label="Spacecraft Design &amp; Flight Tutorial">
+        <div class="tut-header">
+          <div class="tut-meta">
+            <span id="tut-step-badge" class="status-badge badge-cyan">STEP 1 / 9</span>
+            <span id="tut-phase-tag" class="tut-phase-tag">VAB BASICS</span>
+          </div>
+          <button id="btn-tut-close" type="button" class="icon-btn" title="Close Tutorial">✕</button>
+        </div>
+        <div class="tut-progress-track">
+          <div id="tut-progress-fill" class="tut-progress-fill" style="width: 11%"></div>
+        </div>
+        <div class="tut-content">
+          <h3 id="tut-title" class="tut-title">Welcome to Helios Orbital Works</h3>
+          <p id="tut-body" class="tut-body"></p>
+          <div id="tut-objective" class="tut-objective hidden"></div>
+        </div>
+        <div class="tut-footer">
+          <button id="btn-tut-back" type="button" class="btn btn-sm btn-ghost hidden">← Back</button>
+          <button id="btn-tut-skip" type="button" class="btn btn-sm btn-ghost">Skip</button>
+          <button id="btn-tut-restore" type="button" class="btn btn-sm btn-ghost hidden" title="Restore the spacecraft you had open before starting the tutorial">Restore Previous Craft</button>
+          <div class="tut-spacer"></div>
+          <button id="btn-tut-next" type="button" class="btn btn-sm btn-primary">Start Guided Build</button>
         </div>
       </div>
 

@@ -17,6 +17,7 @@ export interface NavballState {
   speedMS: number;
   velocityMode: VelocityDisplayMode;
   sasMode: SasMode;
+  sasEnabled: boolean;
   destroyed: boolean;
 }
 
@@ -336,7 +337,7 @@ export class NavballRenderer {
         sasKey: SasMode | null;
       }[] = [
         { kind: 'radialOut', vec: upN, sasKey: 'radialOut' },
-        { kind: 'radialIn', vec: this.toNav(state.radialInWorld), sasKey: null },
+        { kind: 'radialIn', vec: this.toNav(state.radialInWorld), sasKey: 'radialIn' },
         { kind: 'normal', vec: this.toNav(state.normalWorld), sasKey: 'normal' },
         { kind: 'antinormal', vec: this.toNav(state.antiNormalWorld), sasKey: 'antinormal' },
         { kind: 'retrograde', vec: this.toNav(state.retrogradeWorld), sasKey: 'retrograde' },
@@ -349,7 +350,14 @@ export class NavballRenderer {
           const alpha = Math.max(0.25, Math.min(1, (m.vec.z + 0.08) * 3.5));
           const sx = cx + m.vec.x * R;
           const sy = cy - m.vec.y * R;
-          this.drawOrbitalIcon(ctx, m.kind, sx, sy, alpha, m.sasKey === state.sasMode);
+          this.drawOrbitalIcon(
+            ctx,
+            m.kind,
+            sx,
+            sy,
+            alpha,
+            state.sasEnabled && m.sasKey === state.sasMode
+          );
         }
       }
     }
@@ -359,18 +367,20 @@ export class NavballRenderer {
     // Draw directional rim pointer arrows for off-hemisphere active SAS target (or Prograde)
     if (!state.destroyed) {
       const pointerTargets: { vec: NavVec; color: string }[] = [];
-      if (state.sasMode === 'prograde') {
+      if (state.sasEnabled && state.sasMode === 'prograde') {
         pointerTargets.push({ vec: this.toNav(state.progradeWorld), color: '#32e88a' });
-      } else if (state.sasMode === 'retrograde') {
+      } else if (state.sasEnabled && state.sasMode === 'retrograde') {
         pointerTargets.push({ vec: this.toNav(state.retrogradeWorld), color: '#32e88a' });
-      } else if (state.sasMode === 'normal') {
+      } else if (state.sasEnabled && state.sasMode === 'normal') {
         pointerTargets.push({ vec: this.toNav(state.normalWorld), color: '#e856ff' });
-      } else if (state.sasMode === 'antinormal') {
+      } else if (state.sasEnabled && state.sasMode === 'antinormal') {
         pointerTargets.push({ vec: this.toNav(state.antiNormalWorld), color: '#e856ff' });
-      } else if (state.sasMode === 'radialOut') {
+      } else if (state.sasEnabled && state.sasMode === 'radialOut') {
         pointerTargets.push({ vec: upN, color: '#38d6ff' });
+      } else if (state.sasEnabled && state.sasMode === 'radialIn') {
+        pointerTargets.push({ vec: this.toNav(state.radialInWorld), color: '#38d6ff' });
       } else {
-        // In Manual mode, gently point toward Prograde when behind you
+        // In Stability Hold or SAS Off, gently point toward Prograde when behind you
         pointerTargets.push({ vec: this.toNav(state.progradeWorld), color: '#32e88a' });
       }
 

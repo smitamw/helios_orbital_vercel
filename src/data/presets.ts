@@ -689,6 +689,7 @@ export const PRESET_BLUEPRINTS: Record<string, SpacecraftBlueprint> = {
         radialHeightFrac: 0.35,
         radialAngle: 0,
         symmetry: 2,
+        symmetryMode: 'mirror',
         enabled: true,
         paintScheme: 'nasa-white',
       },

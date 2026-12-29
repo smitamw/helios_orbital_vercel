@@ -29,6 +29,23 @@ export interface ParachuteRig {
   deployFrac: number;
 }
 
+export interface RcsNozzleHandle {
+  /** Unit thrust force imparted onto the ship in part-local coordinates (opposite of exhaust direction) */
+  forceDirLocal: THREE.Vector3;
+  /** Plume group at nozzle exit oriented along +Y = exhaust direction */
+  plumeGroup: THREE.Group;
+  /** Live shader uniforms for intensity & turbulence animation */
+  plumeUniforms: {
+    uIntensity: { value: number };
+    uTime: { value: number };
+  };
+}
+
+export interface RcsBlockRig {
+  uid: string;
+  nozzles: RcsNozzleHandle[];
+}
+
 export interface PlumeVolUniforms {
   [uniform: string]: THREE.IUniform<unknown>;
   uTime: { value: number };
@@ -85,6 +102,7 @@ export interface BuiltPartHandles {
   solarPivots: THREE.Object3D[];
   landingLegs: LandingLegRig[];
   parachutes: ParachuteRig[];
+  rcsBlocks: RcsBlockRig[];
 }
 
 function makeMat(params: THREE.MeshStandardMaterialParameters): THREE.MeshStandardMaterial {
@@ -826,7 +844,8 @@ function createPlume(
 export function buildPartUnitMesh(
   def: PartDefinition,
   inst: PartInstance,
-  cutaway: boolean
+  cutaway: boolean,
+  mirrorZ = false
 ): BuiltPartHandles {
   const tex = getProceduralTextures();
   const group = new THREE.Group();
@@ -836,6 +855,7 @@ export function buildPartUnitMesh(
   const solarPivots: THREE.Object3D[] = [];
   const landingLegs: LandingLegRig[] = [];
   const parachutes: ParachuteRig[] = [];
+  const rcsBlocks: RcsBlockRig[] = [];
 
   const r = def.diameter / 2;
   const h = def.height;
@@ -1832,21 +1852,206 @@ export function buildPartUnitMesh(
     }
 
     case 'rcs-quad': {
-      const pod = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.52, 0.45), whiteHull);
+      const pod = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.48, 0.42), whiteHull);
       pod.position.x = 0.22;
       group.add(pod);
-      const dirs: [number, number, number, number, number][] = [
-        [0, 0.35, 0, 0, 0],
-        [0, -0.35, 0, Math.PI, 0],
-        [0, 0, 0.35, Math.PI / 2, 0],
-        [0, 0, -0.35, -Math.PI / 2, 0],
+
+      // 5-way thruster bells mounted flush onto pod faces: +Y, -Y, +Z, -Z, and radial outward +X.
+      // Narrow throat (r=0.048) sits at y=0 against the pod; wide open bell mouth (r=0.13) flares outward along +exhaustDir!
+      const nozzleSpecs: {
+        pos: [number, number, number];
+        exhaustDir: [number, number, number];
+      }[] = [
+        { pos: [0.28, 0.24, 0], exhaustDir: [0, 1, 0] },
+        { pos: [0.28, -0.24, 0], exhaustDir: [0, -1, 0] },
+        { pos: [0.28, 0, 0.21], exhaustDir: [0, 0, 1] },
+        { pos: [0.28, 0, -0.21], exhaustDir: [0, 0, -1] },
+        { pos: [0.43, 0, 0], exhaustDir: [1, 0, 0] },
       ];
-      for (const [dx, dy, dz, rx, rz] of dirs) {
-        const bell = new THREE.Mesh(new THREE.ConeGeometry(0.09, 0.22, 10, 1, true), darkMetal);
-        bell.position.set(0.32 + dx, dy, dz);
-        bell.rotation.set(rx, 0, rz);
-        group.add(bell);
+
+      const nozzleMat = makeMat({
+        color: 0x3b4454,
+        metalness: 0.86,
+        roughness: 0.28,
+        side: THREE.DoubleSide,
+      });
+      nozzleMat.userData.skipPaint = true;
+
+      const throatDarkMat = makeMat({
+        color: 0x0b0f16,
+        metalness: 0.3,
+        roughness: 0.9,
+        side: THREE.DoubleSide,
+      });
+      throatDarkMat.userData.skipPaint = true;
+
+      const collarGeo = new THREE.CylinderGeometry(0.068, 0.082, 0.065, 12);
+      collarGeo.translate(0, 0.02, 0);
+
+      // CylinderGeometry(radiusTop, radiusBottom, height): radiusTop is at +Y (wide exit), radiusBottom at -Y (narrow throat)
+      const bellGeo = new THREE.CylinderGeometry(0.13, 0.048, 0.28, 14, 1, true);
+      bellGeo.translate(0, 0.14, 0);
+
+      const rimGeo = new THREE.TorusGeometry(0.13, 0.013, 8, 16);
+      rimGeo.rotateX(Math.PI / 2);
+      rimGeo.translate(0, 0.28, 0);
+
+      const throatCapGeo = new THREE.CircleGeometry(0.048, 12);
+      throatCapGeo.rotateX(-Math.PI / 2);
+      throatCapGeo.translate(0, 0.03, 0);
+
+      // Volumetric two-layer RCS vacuum exhaust plume (vUv.y = 0 at nozzle throat, 1 at plume tip)
+      const outerPlumeGeo = new THREE.CylinderGeometry(0.72, 0.085, 1.0, 16, 1, true);
+      outerPlumeGeo.translate(0, 0.5, 0);
+
+      const corePlumeGeo = new THREE.CylinderGeometry(0.22, 0.052, 0.62, 12, 1, true);
+      corePlumeGeo.translate(0, 0.31, 0);
+
+      const throatFlashGeo = new THREE.SphereGeometry(0.125, 10, 8);
+      throatFlashGeo.translate(0, 0.04, 0);
+
+      const rcsPlumeVert = /* glsl */ `
+        varying vec2 vUv;
+        varying vec3 vNormView;
+        varying vec3 vViewPos;
+        void main() {
+          vUv = uv;
+          vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+          vViewPos = -mvPos.xyz;
+          vNormView = normalize(normalMatrix * normal);
+          gl_Position = projectionMatrix * mvPos;
+        }
+      `;
+
+      const rcsOuterFrag = /* glsl */ `
+        precision highp float;
+        uniform float uIntensity;
+        uniform float uTime;
+        varying vec2 vUv;
+        varying vec3 vNormView;
+        varying vec3 vViewPos;
+        void main() {
+          float y = vUv.y;
+          float axial = pow(max(0.0, 1.0 - y), 1.45) * smoothstep(0.0, 0.06, y);
+          float ndv = abs(dot(normalize(vNormView), normalize(vViewPos)));
+          float edge = pow(clamp(ndv, 0.0, 1.0), 0.55);
+          float streak = 0.88 + 0.12 * sin(vUv.x * 37.699 + uTime * 28.0 - y * 14.0);
+          float hot = exp(-y * 5.0);
+          vec3 col = mix(vec3(0.58, 0.9, 1.0), vec3(1.0, 1.0, 1.0), hot);
+          float alpha = clamp(axial * edge * streak * uIntensity * 0.88, 0.0, 1.0);
+          gl_FragColor = vec4(col * (1.1 + 0.7 * hot), alpha);
+        }
+      `;
+
+      const rcsCoreFrag = /* glsl */ `
+        precision highp float;
+        uniform float uIntensity;
+        uniform float uTime;
+        varying vec2 vUv;
+        varying vec3 vNormView;
+        varying vec3 vViewPos;
+        void main() {
+          float y = vUv.y;
+          float axial = pow(max(0.0, 1.0 - y), 1.2) * smoothstep(0.0, 0.04, y);
+          float flicker = 0.92 + 0.08 * sin(uTime * 48.0 - y * 18.0);
+          vec3 col = mix(vec3(0.75, 0.96, 1.0), vec3(1.0, 1.0, 1.0), exp(-y * 3.0));
+          float alpha = clamp(axial * flicker * uIntensity * 0.96, 0.0, 1.0);
+          gl_FragColor = vec4(col * 1.65, alpha);
+        }
+      `;
+
+      const rcsFlashFrag = /* glsl */ `
+        precision highp float;
+        uniform float uIntensity;
+        varying vec3 vNormView;
+        varying vec3 vViewPos;
+        void main() {
+          float ndv = abs(dot(normalize(vNormView), normalize(vViewPos)));
+          float alpha = clamp(pow(ndv, 1.1) * uIntensity * 0.9, 0.0, 1.0);
+          gl_FragColor = vec4(vec3(0.92, 0.98, 1.0) * 1.8, alpha);
+        }
+      `;
+
+      const upVec = new THREE.Vector3(0, 1, 0);
+      const nozzles: RcsNozzleHandle[] = [];
+
+      for (const spec of nozzleSpecs) {
+        const exhaust = new THREE.Vector3(
+          spec.exhaustDir[0],
+          spec.exhaustDir[1],
+          spec.exhaustDir[2]
+        ).normalize();
+        const q = new THREE.Quaternion().setFromUnitVectors(upVec, exhaust);
+
+        const nozzleGroup = new THREE.Group();
+        nozzleGroup.position.set(spec.pos[0], spec.pos[1], spec.pos[2]);
+        nozzleGroup.quaternion.copy(q);
+
+        const collar = new THREE.Mesh(collarGeo, titaniumMat);
+        const bell = new THREE.Mesh(bellGeo, nozzleMat);
+        const rim = new THREE.Mesh(rimGeo, titaniumMat);
+        const throatCap = new THREE.Mesh(throatCapGeo, throatDarkMat);
+        nozzleGroup.add(collar, bell, rim, throatCap);
+        group.add(nozzleGroup);
+
+        const plumeUniforms = {
+          uIntensity: { value: 0 },
+          uTime: { value: 0 },
+        };
+
+        const outerMat = new THREE.ShaderMaterial({
+          uniforms: plumeUniforms,
+          vertexShader: rcsPlumeVert,
+          fragmentShader: rcsOuterFrag,
+          transparent: true,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+        });
+        const coreMat = new THREE.ShaderMaterial({
+          uniforms: plumeUniforms,
+          vertexShader: rcsPlumeVert,
+          fragmentShader: rcsCoreFrag,
+          transparent: true,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+        });
+        const flashMat = new THREE.ShaderMaterial({
+          uniforms: plumeUniforms,
+          vertexShader: rcsPlumeVert,
+          fragmentShader: rcsFlashFrag,
+          transparent: true,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+          side: THREE.FrontSide,
+        });
+
+        const plumeGroup = new THREE.Group();
+        plumeGroup.position
+          .set(spec.pos[0], spec.pos[1], spec.pos[2])
+          .addScaledVector(exhaust, 0.24);
+        plumeGroup.quaternion.copy(q);
+        plumeGroup.visible = false;
+        plumeGroup.userData.skipPaint = true;
+
+        const outerMesh = new THREE.Mesh(outerPlumeGeo, outerMat);
+        const coreMesh = new THREE.Mesh(corePlumeGeo, coreMat);
+        const flashMesh = new THREE.Mesh(throatFlashGeo, flashMat);
+        outerMesh.frustumCulled = false;
+        coreMesh.frustumCulled = false;
+        flashMesh.frustumCulled = false;
+        plumeGroup.add(outerMesh, coreMesh, flashMesh);
+        group.add(plumeGroup);
+
+        nozzles.push({
+          forceDirLocal: exhaust.clone().negate(),
+          plumeGroup,
+          plumeUniforms,
+        });
       }
+
+      rcsBlocks.push({ uid: inst.uid, nozzles });
       break;
     }
 
@@ -2074,6 +2279,7 @@ export function buildPartUnitMesh(
         emissiveIntensity: 1.0,
         metalness: 0.24,
         roughness: 0.56,
+        side: THREE.DoubleSide,
       });
       tpsMaterials.push(tpsBellyMat);
 
@@ -2109,10 +2315,10 @@ export function buildPartUnitMesh(
       const wingMesh = new THREE.Mesh(extrudeGeo, whiteHull);
       group.add(wingMesh);
 
-      // Ceramic TPS thermal tile sheet laminated onto the windward (+Z / -Z) face
+      // Ceramic TPS thermal tile sheet laminated onto the windward belly face (mirrored cleanly on bilateral copy!)
       const tpsGeo = new THREE.ShapeGeometry(wingShape);
       const tpsTop = new THREE.Mesh(tpsGeo, tpsBellyMat);
-      tpsTop.position.z = thick * 0.5 + thick * 0.29;
+      tpsTop.position.z = (mirrorZ ? -1 : 1) * (thick * 0.5 + thick * 0.29);
       tpsTop.userData.skipPaint = true;
       group.add(tpsTop);
 
@@ -2178,6 +2384,7 @@ export function buildPartUnitMesh(
     solarPivots,
     landingLegs,
     parachutes,
+    rcsBlocks,
   };
 }
 

@@ -4,6 +4,7 @@ import { TransformControls } from 'three/examples/jsm/controls/TransformControls
 import {
   PartDefinition,
   SpacecraftBlueprint,
+  SymmetryMode,
   VabGizmoMode,
   VesselAnalysis,
 } from '../types';
@@ -64,6 +65,7 @@ export class VabSceneController {
 
   private placingDef: PartDefinition | null = null;
   private placingSymmetry: 1 | 2 | 3 | 4 = 1;
+  private placingSymmetryMode: SymmetryMode = 'radial';
   private placementQuat = new THREE.Quaternion();
   private hoveredNode: AttachNodeHandle | null = null;
   private hoveredRadial: {
@@ -150,8 +152,13 @@ export class VabSceneController {
       }
 
       for (const m of this.activeBinding.mirrors) {
-        m.position.copy(p);
-        m.rotation.copy(r);
+        if (this.activeBinding.symmetryMode === 'mirror') {
+          m.position.set(p.x, p.y, -p.z);
+          m.rotation.set(-r.x, -r.y, r.z);
+        } else {
+          m.position.copy(p);
+          m.rotation.copy(r);
+        }
       }
       this.callbacks.onTransformPart(
         this.activeBinding.uid,
@@ -329,10 +336,15 @@ export class VabSceneController {
     this.transformControls.attach(binding.primary);
   }
 
-  setPlacementMode(def: PartDefinition | null, symmetry: 1 | 2 | 3 | 4): void {
+  setPlacementMode(
+    def: PartDefinition | null,
+    symmetry: 1 | 2 | 3 | 4,
+    symmetryMode: SymmetryMode = 'radial'
+  ): void {
     const changedDef = this.placingDef?.id !== def?.id;
     this.placingDef = def;
-    this.placingSymmetry = symmetry;
+    this.placingSymmetry = symmetryMode === 'mirror' ? 2 : symmetry;
+    this.placingSymmetryMode = symmetryMode;
     this.hoveredNode = null;
     this.hoveredRadial = null;
     if (changedDef || !def) {
@@ -353,7 +365,9 @@ export class VabSceneController {
     this.ghostGroup.visible = false;
     if (!this.placingDef) return;
 
-    const sym = this.placingDef.attachMode === 'inline' ? 1 : this.placingSymmetry;
+    const isMirror =
+      this.placingDef.attachMode !== 'inline' && this.placingSymmetryMode === 'mirror';
+    const sym = this.placingDef.attachMode === 'inline' ? 1 : isMirror ? 2 : this.placingSymmetry;
     for (let k = 0; k < sym; k++) {
       const dummyInst = {
         uid: 'ghost',
@@ -363,7 +377,7 @@ export class VabSceneController {
         symmetry: 1 as const,
         enabled: true,
       };
-      const built = buildPartUnitMesh(this.placingDef, dummyInst, false);
+      const built = buildPartUnitMesh(this.placingDef, dummyInst, false, isMirror && k === 1);
       built.group.traverse((obj) => {
         if ((obj as THREE.Mesh).isMesh) {
           const m = obj as THREE.Mesh;
@@ -430,17 +444,25 @@ export class VabSceneController {
       this.ghostGroup.position.set(0, 0, 0);
       this.ghostGroup.quaternion.identity();
 
-      const sym = this.placingSymmetry;
+      const isMirror = this.placingSymmetryMode === 'mirror';
+      const sym = isMirror ? 2 : this.placingSymmetry;
       const isVert = this.placingDef.radialOrientation === 'vertical';
       const isTank = Boolean(this.placingDef.tank);
       const offsetR = isVert
         ? parentFrame.radius + this.placingDef.diameter * 0.5 + (isTank ? 0.18 : 0.05)
         : parentFrame.radius - 0.05;
       const localAttachY = (this.hoveredRadial.heightFrac - 0.5) * parentFrame.height;
+      const placeE = new THREE.Euler().setFromQuaternion(this.placementQuat, 'XYZ');
+      const mirrorPlaceQ = new THREE.Quaternion().setFromEuler(
+        new THREE.Euler(-placeE.x, -placeE.y, placeE.z, 'XYZ')
+      );
 
       this.ghostGroup.children.forEach((child, k) => {
         child.visible = k < sym;
-        const a = this.hoveredRadial!.angle + (k * Math.PI * 2) / sym;
+        const isMirroredCopy = isMirror && k === 1;
+        const a = isMirroredCopy
+          ? Math.PI - this.hoveredRadial!.angle
+          : this.hoveredRadial!.angle + (k * Math.PI * 2) / sym;
         const localPos = new THREE.Vector3(Math.cos(a) * offsetR, localAttachY, Math.sin(a) * offsetR);
         child.position
           .copy(localPos)
@@ -449,7 +471,7 @@ export class VabSceneController {
         const mountQ = parentFrame.quaternion
           .clone()
           .multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), -a));
-        child.quaternion.copy(mountQ).multiply(this.placementQuat);
+        child.quaternion.copy(mountQ).multiply(isMirroredCopy ? mirrorPlaceQ : this.placementQuat);
       });
       return;
     }
