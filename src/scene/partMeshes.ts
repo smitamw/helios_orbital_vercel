@@ -46,6 +46,34 @@ export interface RcsBlockRig {
   nozzles: RcsNozzleHandle[];
 }
 
+export interface EngineGimbalRig {
+  uid: string;
+  defId: string;
+  /** Group centered at the nozzle throat that pivots the parabolic bell & plume up to ±maxGimbalRad */
+  pivot: THREE.Group;
+  maxGimbalRad: number;
+  currentPitchRad: number;
+  currentYawRad: number;
+}
+
+export interface SolarPanelRig {
+  uid: string;
+  /** Gimbal pivot that rotates panels to track Sun or feather edge-on */
+  pivot: THREE.Group;
+  /** Telescoping/folding wing group scaled cleanly into stowage canister on retract */
+  extendGroup: THREE.Group;
+  /** Current deploy fraction (0 = retracted inside armored canister, 1 = fully extended) */
+  deployFrac: number;
+}
+
+export interface RadiatorRig {
+  uid: string;
+  /** Accordion radiator wing group scaled cleanly into armored stowage pod on retract */
+  extendGroup: THREE.Group;
+  /** Current deploy fraction (0 = retracted inside pod, 1 = fully deployed) */
+  deployFrac: number;
+}
+
 export interface PlumeVolUniforms {
   [uniform: string]: THREE.IUniform<unknown>;
   uTime: { value: number };
@@ -100,9 +128,80 @@ export interface BuiltPartHandles {
   tpsMaterials: THREE.MeshStandardMaterial[];
   plumeGroups: PlumeHandle[];
   solarPivots: THREE.Object3D[];
+  solarRigs: SolarPanelRig[];
+  radiatorRigs: RadiatorRig[];
   landingLegs: LandingLegRig[];
   parachutes: ParachuteRig[];
   rcsBlocks: RcsBlockRig[];
+  engineGimbals: EngineGimbalRig[];
+}
+
+/**
+ * Evaluates a Rao 80% parabolic rocket nozzle radius along normalized expansion fraction t in [0, 1]
+ * (t = 0 at throat, t = 1 at exit lip). Rapidly flares near the throat and smoothly curves toward axial exit!
+ */
+function evalParabolicBellRadius(t: number, throatR: number, exitR: number): number {
+  const u = Math.max(0, Math.min(1, t));
+  const omt = 1 - u;
+  // Quadratic Bézier control point creates authentic high initial expansion angle (~32°) curving to ~7° exit
+  const p1r = throatR + (exitR - throatR) * 0.66;
+  return omt * omt * throatR + 2 * omt * u * p1r + u * u * exitR;
+}
+
+/**
+ * Builds a realistic Rao parabolic rocket engine bell using LatheGeometry:
+ *   y = +height/2  (upper converging combustion chamber transition)
+ *   y = +height*0.36 (rounded supersonic throat)
+ *   y = -height/2  (flared parabolic exit skirt + thickened cooling lip)
+ */
+function createParabolicBellGeometry(
+  throatR: number,
+  exitR: number,
+  height: number,
+  radialSegs = 40,
+  profileSegs = 22
+): THREE.LatheGeometry {
+  const pts: THREE.Vector2[] = [];
+  const yTop = height * 0.5;
+  const yThroat = height * 0.36;
+  const yExit = -height * 0.5;
+  const inletR = throatR * 1.28;
+
+  // 1. Short converging chamber-to-throat inlet (top 14% of height)
+  const convSteps = 5;
+  for (let i = 0; i <= convSteps; i++) {
+    const f = i / convSteps;
+    const smooth = 0.5 - 0.5 * Math.cos(f * Math.PI);
+    const rad = inletR + (throatR - inletR) * smooth;
+    const y = yTop + (yThroat - yTop) * f;
+    pts.push(new THREE.Vector2(rad, y));
+  }
+
+  // 2. Rao parabolic supersonic expansion bell (quadratic Bézier in (r, y) space!)
+  const p0r = throatR;
+  const p0y = yThroat;
+  const p1r = throatR + (exitR - throatR) * 0.66;
+  const p1y = yThroat + (yExit - yThroat) * 0.32;
+  const p2r = exitR;
+  const p2y = yExit;
+
+  for (let i = 1; i <= profileSegs; i++) {
+    const u = i / profileSegs;
+    const omt = 1 - u;
+    const rad = omt * omt * p0r + 2 * omt * u * p1r + u * u * p2r;
+    const y = omt * omt * p0y + 2 * omt * u * p1y + u * u * p2y;
+    pts.push(new THREE.Vector2(rad, y));
+  }
+
+  // Subtle rolled lip return at exit rim for realistic wall thickness under grazing sunlight
+  pts.push(new THREE.Vector2(exitR * 0.985, yExit + height * 0.012));
+
+  // Reverse so profile runs strictly bottom-to-top (increasing Y), ensuring OUTWARD vertex normals in Three.js LatheGeometry!
+  pts.reverse();
+
+  const geo = new THREE.LatheGeometry(pts, radialSegs);
+  geo.computeVertexNormals();
+  return geo;
 }
 
 function makeMat(params: THREE.MeshStandardMaterialParameters): THREE.MeshStandardMaterial {
@@ -853,9 +952,12 @@ export function buildPartUnitMesh(
   const tpsMaterials: THREE.MeshStandardMaterial[] = [];
   const plumeGroups: BuiltPartHandles['plumeGroups'] = [];
   const solarPivots: THREE.Object3D[] = [];
+  const solarRigs: SolarPanelRig[] = [];
+  const radiatorRigs: RadiatorRig[] = [];
   const landingLegs: LandingLegRig[] = [];
   const parachutes: ParachuteRig[] = [];
   const rcsBlocks: RcsBlockRig[] = [];
+  const engineGimbals: EngineGimbalRig[] = [];
 
   const r = def.diameter / 2;
   const h = def.height;
@@ -1207,24 +1309,34 @@ export function buildPartUnitMesh(
         group.add(pod);
       }
 
-      // High-expansion carbon-carbon nozzle bell
+      // High-expansion carbon-carbon Rao parabolic nozzle bell
+      const bellH = h * 0.48;
       const nozzle = new THREE.Mesh(
-        new THREE.CylinderGeometry(r * 0.24, r * 0.72, h * 0.46, 28, 1, true),
-        makeMat({ color: 0x262a33, metalness: 0.85, roughness: 0.35, side: THREE.DoubleSide })
+        createParabolicBellGeometry(r * 0.22, r * 0.74, bellH, 36, 20),
+        makeMat({ color: 0x262a33, metalness: 0.86, roughness: 0.32, side: THREE.DoubleSide })
       );
-      nozzle.position.y = -h * 0.27;
+      nozzle.position.y = -h * 0.26;
       group.add(nozzle);
+
+      // Regenerative exit reinforcement ring
+      const lipRing = new THREE.Mesh(
+        new THREE.TorusGeometry(r * 0.74, 0.045, 8, 36),
+        titaniumMat
+      );
+      lipRing.rotation.x = Math.PI / 2;
+      lipRing.position.y = -h * 0.5;
+      group.add(lipRing);
 
       // Glowing throat interior
       const throat = new THREE.Mesh(
-        new THREE.CircleGeometry(r * 0.25, 20),
+        new THREE.CircleGeometry(r * 0.22, 20),
         makeMat({ color: 0x8ad8ff, emissive: 0x3fb2ff, emissiveIntensity: 1.2, side: THREE.DoubleSide })
       );
       throat.rotation.x = Math.PI / 2;
-      throat.position.y = -h * 0.05;
+      throat.position.y = -h * 0.09;
       group.add(throat);
 
-      const plume = createPlume(def, -h * 0.5, r * 0.68, inst.uid);
+      const plume = createPlume(def, -h * 0.5, r * 0.7, inst.uid);
       group.add(plume.group);
       plumeGroups.push(plume);
       break;
@@ -1269,15 +1381,39 @@ export function buildPartUnitMesh(
         group.add(tor);
       }
 
-      // Huge superconducting/regenerative bell nozzle
+      // Huge superconducting/regenerative Rao parabolic bell nozzle
+      const gasBellH = h * 0.48;
       const bell = new THREE.Mesh(
-        new THREE.CylinderGeometry(r * 0.4, r * 0.95, h * 0.46, 32, 1, true),
-        makeMat({ color: 0x353d4d, metalness: 0.85, roughness: 0.28, side: THREE.DoubleSide })
+        createParabolicBellGeometry(r * 0.36, r * 0.96, gasBellH, 42, 22),
+        makeMat({ color: 0x353d4d, metalness: 0.86, roughness: 0.26, side: THREE.DoubleSide })
       );
-      bell.position.y = -h * 0.27;
+      bell.position.y = -h * 0.26;
       group.add(bell);
 
-      const plume = createPlume(def, -h * 0.5, r * 0.88, inst.uid);
+      // Regenerative manifold bands along the parabolic contour
+      for (const uBand of [0.35, 0.7, 0.98]) {
+        const omt = 1 - uBand;
+        const bRad = evalParabolicBellRadius(uBand, r * 0.36, r * 0.96);
+        const yTh = -h * 0.26 + gasBellH * 0.36;
+        const yEx = -h * 0.5;
+        const yMid = yTh + (yEx - yTh) * 0.32;
+        const bY = omt * omt * yTh + 2 * omt * uBand * yMid + uBand * uBand * yEx;
+        const band = new THREE.Mesh(new THREE.TorusGeometry(bRad + 0.02, 0.055, 8, 40), titaniumMat);
+        band.rotation.x = Math.PI / 2;
+        band.position.y = bY;
+        group.add(band);
+      }
+
+      // Bright cyan plasma throat glow inside bell
+      const gasThroat = new THREE.Mesh(
+        new THREE.CircleGeometry(r * 0.36, 24),
+        plasmaGlow
+      );
+      gasThroat.rotation.x = Math.PI / 2;
+      gasThroat.position.y = -h * 0.09;
+      group.add(gasThroat);
+
+      const plume = createPlume(def, -h * 0.5, r * 0.9, inst.uid);
       group.add(plume.group);
       plumeGroups.push(plume);
       break;
@@ -1366,61 +1502,118 @@ export function buildPartUnitMesh(
     }
 
     case 'engine-methalox': {
-      // Vacuum-optimized Methalox (Raptor-V style): dense turbopump powerhead + huge corrugated bell
-      const powerhead = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.62, r * 0.45, h * 0.28, 20), titaniumMat);
-      powerhead.position.y = h * 0.36;
+      // Vacuum-optimized Methalox (Raptor-V): dense turbopump powerhead + 15° TVC gimbaled parabolic bell!
+      const powerhead = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.62, r * 0.44, h * 0.26, 24), titaniumMat);
+      powerhead.position.y = h * 0.37;
       group.add(powerhead);
 
-      // Turbopump manifold spheres & pipes
+      // Turbopump manifold spheres, preburners & gimbal mount collar
       for (let i = 0; i < 4; i++) {
         const a = (i * Math.PI) / 2;
         const pump = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.22, h * 0.22, 12), darkMetal);
-        pump.position.set(Math.cos(a) * r * 0.5, h * 0.32, Math.sin(a) * r * 0.5);
+        pump.position.set(Math.cos(a) * r * 0.48, h * 0.33, Math.sin(a) * r * 0.48);
         group.add(pump);
       }
+      const gimbalRing = new THREE.Mesh(new THREE.TorusGeometry(r * 0.34, 0.09, 10, 28), darkMetal);
+      gimbalRing.rotation.x = Math.PI / 2;
+      gimbalRing.position.y = h * 0.21;
+      group.add(gimbalRing);
 
-      // Huge vacuum expansion nozzle
-      const bell = new THREE.Mesh(
-        new THREE.CylinderGeometry(r * 0.26, r * 0.94, h * 0.72, 34, 1, true),
-        makeMat({ color: 0x3b424f, metalness: 0.88, roughness: 0.28, side: THREE.DoubleSide })
-      );
-      bell.position.y = -h * 0.14;
-      group.add(bell);
-
-      // Stiffening hoops around vacuum bell
-      for (const f of [-0.02, -0.22, -0.42]) {
-        const frac = (0.22 - f) / 0.72;
-        const rr = r * (0.26 + frac * 0.68);
-        const hoop = new THREE.Mesh(new THREE.TorusGeometry(rr, 0.05, 8, 32), titaniumMat);
-        hoop.rotation.x = Math.PI / 2;
-        hoop.position.y = h * f;
-        group.add(hoop);
+      // Dual angled hydraulic TVC gimbal actuator cylinders on the powerhead frame
+      const actuatorMat = makeMat({ color: 0xcbd5e2, metalness: 0.9, roughness: 0.2 });
+      for (const ang of [Math.PI * 0.25, Math.PI * 0.75]) {
+        const act = new THREE.Mesh(new THREE.CylinderGeometry(0.065, 0.065, h * 0.28, 10), actuatorMat);
+        act.position.set(Math.cos(ang) * r * 0.46, h * 0.16, Math.sin(ang) * r * 0.46);
+        act.rotation.z = Math.cos(ang) * 0.32;
+        act.rotation.x = -Math.sin(ang) * 0.32;
+        group.add(act);
       }
 
-      const plume = createPlume(def, -h * 0.5, r * 0.9, inst.uid);
-      group.add(plume.group);
+      // Gimbal pivot centered at the supersonic throat (y = +h * 0.21) for ±15° thrust vectoring!
+      const gimbalPivot = new THREE.Group();
+      gimbalPivot.position.y = h * 0.21;
+      group.add(gimbalPivot);
+
+      const bellH = h * 0.74;
+      const throatR = r * 0.24;
+      const exitR = r * 0.94;
+      // Position bell so its throat (local +0.36*bellH) sits right near the gimbal pivot and exit hits -h*0.50
+      const bellCenterY = -h * 0.71 + bellH * 0.5;
+      const bell = new THREE.Mesh(
+        createParabolicBellGeometry(throatR, exitR, bellH, 44, 24),
+        makeMat({ color: 0x5c6678, metalness: 0.84, roughness: 0.28, side: THREE.DoubleSide })
+      );
+      bell.position.y = bellCenterY;
+      gimbalPivot.add(bell);
+
+      // Inner combustion chamber / throat glow
+      const throatDisc = new THREE.Mesh(
+        new THREE.CircleGeometry(throatR * 0.96, 22),
+        makeMat({ color: 0xffd2a1, emissive: 0xff7a2e, emissiveIntensity: 0.9, side: THREE.DoubleSide })
+      );
+      throatDisc.rotation.x = Math.PI / 2;
+      throatDisc.position.y = bellCenterY + bellH * 0.36;
+      gimbalPivot.add(throatDisc);
+
+      // Stiffening regenerative hoops fitted flush onto the Rao parabolic contour
+      const yTh = bellCenterY + bellH * 0.36;
+      const yEx = bellCenterY - bellH * 0.5;
+      const yMid = yTh + (yEx - yTh) * 0.32;
+      for (const uBand of [0.22, 0.48, 0.74, 0.985]) {
+        const omt = 1 - uBand;
+        const rr = evalParabolicBellRadius(uBand, throatR, exitR);
+        const yy = omt * omt * yTh + 2 * omt * uBand * yMid + uBand * uBand * yEx;
+        const hoop = new THREE.Mesh(new THREE.TorusGeometry(rr + 0.015, 0.048, 8, 40), titaniumMat);
+        hoop.rotation.x = Math.PI / 2;
+        hoop.position.y = yy;
+        gimbalPivot.add(hoop);
+      }
+
+      // Mount exhaust plume directly inside gimbalPivot so the jet deflects ±15° with the nozzle bell!
+      const plume = createPlume(def, yEx, r * 0.9, inst.uid);
+      gimbalPivot.add(plume.group);
       plumeGroups.push(plume);
+
+      engineGimbals.push({
+        uid: inst.uid,
+        defId: def.id,
+        pivot: gimbalPivot,
+        maxGimbalRad: THREE.MathUtils.degToRad(def.engine?.gimbalDeg ?? 15),
+        currentPitchRad: 0,
+        currentYawRad: 0,
+      });
       break;
     }
 
     case 'solar-wing': {
-      // Articulated gimbal root -> long deployable photovoltaic wing along +X!
-      const mount = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.34, 0.55, 14), darkMetal);
+      // Articulated gimbal root + armored stowage canister -> retractable photovoltaic wing along +X!
+      const mount = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.34, 0.52, 14), darkMetal);
       mount.rotation.z = Math.PI / 2;
-      mount.position.x = 0.25;
+      mount.position.x = 0.24;
       group.add(mount);
 
+      const canister = new THREE.Mesh(new THREE.BoxGeometry(0.54, 0.44, 1.32), whiteHull);
+      canister.position.x = 0.62;
+      group.add(canister);
+
+      const canisterCap = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.38, 1.24), darkMetal);
+      canisterCap.position.x = 0.9;
+      group.add(canisterCap);
+
       const pivot = new THREE.Group();
-      pivot.position.x = 0.55;
+      pivot.position.x = 0.88;
       group.add(pivot);
       solarPivots.push(pivot);
+
+      const extendGroup = new THREE.Group();
+      pivot.add(extendGroup);
 
       const wingLen = 13.5;
       const wingW = 3.2;
       const boom = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, wingLen, 10), titaniumMat);
       boom.rotation.z = Math.PI / 2;
       boom.position.x = wingLen / 2;
-      pivot.add(boom);
+      extendGroup.add(boom);
 
       const solTex = tex.solarCell.clone();
       solTex.needsUpdate = true;
@@ -1435,8 +1628,15 @@ export function buildPartUnitMesh(
       for (const zOff of [-wingW * 0.54, wingW * 0.54]) {
         const blanket = new THREE.Mesh(new THREE.BoxGeometry(wingLen - 0.6, 0.04, wingW * 0.92), panelMat);
         blanket.position.set(wingLen / 2 + 0.2, 0, zOff);
-        pivot.add(blanket);
+        extendGroup.add(blanket);
       }
+
+      solarRigs.push({
+        uid: inst.uid,
+        pivot,
+        extendGroup,
+        deployFrac: 1,
+      });
       break;
     }
 
@@ -1563,31 +1763,42 @@ export function buildPartUnitMesh(
       });
       radiatorMaterials.push(radMat);
 
-      // Deployment hub & central coolant manifold pipe
-      const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.34, 0.7, 12), darkMetal);
+      // Deployment hub & armored stowage housing
+      const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.34, 0.62, 12), darkMetal);
       hub.rotation.z = Math.PI / 2;
-      hub.position.x = 0.35;
+      hub.position.x = 0.3;
       group.add(hub);
 
+      const stowBox = new THREE.Mesh(
+        new THREE.BoxGeometry(0.56, Math.min(2.2, wingHeight * 0.56), 0.44),
+        whiteHull
+      );
+      stowBox.position.x = 0.62;
+      group.add(stowBox);
+
+      const extendGroup = new THREE.Group();
+      extendGroup.position.x = 0.72;
+      group.add(extendGroup);
+
       const headerPipe = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.11, 0.11, wingLen + 0.6, 10),
+        new THREE.CylinderGeometry(0.11, 0.11, wingLen + 0.4, 10),
         titaniumMat
       );
       headerPipe.rotation.z = Math.PI / 2;
-      headerPipe.position.x = wingLen / 2 + 0.4;
-      group.add(headerPipe);
+      headerPipe.position.x = wingLen / 2 + 0.1;
+      extendGroup.add(headerPipe);
 
-      // Segmented radiator panels (upper + lower leaves along the manifold)
+      // Segmented radiator panels (accordion-retractable leaves along the coolant manifold)
       const segments = isLarge ? 4 : isMed ? 3 : 2;
       const segLen = (wingLen - 0.5) / segments;
       for (let s = 0; s < segments; s++) {
-        const px = 0.8 + (s + 0.5) * segLen;
+        const px = 0.25 + (s + 0.5) * segLen;
         const panel = new THREE.Mesh(
           new THREE.BoxGeometry(segLen - 0.14, wingHeight, 0.065),
           radMat
         );
         panel.position.set(px, 0, 0);
-        group.add(panel);
+        extendGroup.add(panel);
 
         // Edge stiffener frame
         const brace = new THREE.Mesh(
@@ -1595,8 +1806,14 @@ export function buildPartUnitMesh(
           darkMetal
         );
         brace.position.set(px + segLen * 0.5 - 0.05, 0, 0);
-        group.add(brace);
+        extendGroup.add(brace);
       }
+
+      radiatorRigs.push({
+        uid: inst.uid,
+        extendGroup,
+        deployFrac: 1,
+      });
       break;
     }
 
@@ -2394,9 +2611,12 @@ export function buildPartUnitMesh(
     tpsMaterials,
     plumeGroups,
     solarPivots,
+    solarRigs,
+    radiatorRigs,
     landingLegs,
     parachutes,
     rcsBlocks,
+    engineGimbals,
   };
 }
 
@@ -2487,4 +2707,22 @@ export function applyLandingLegPose(rig: LandingLegRig, deployFrac: number): voi
   rig.braceStrut.position.copy(topA).addScaledVector(diff, 0.5);
   rig.braceStrut.scale.set(1, len, 1);
   rig.braceStrut.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), diff.normalize());
+}
+
+/** Smoothly telescopes & folds a solar panel wing cleanly into its armored stowage canister */
+export function applySolarPanelDeployPose(rig: SolarPanelRig, deployFrac: number): void {
+  const t = Math.max(0, Math.min(1, deployFrac));
+  rig.deployFrac = t;
+  const ease = t * t * (3 - 2 * t);
+  rig.extendGroup.visible = ease > 0.015;
+  rig.extendGroup.scale.set(0.02 + 0.98 * ease, 1.0, 0.18 + 0.82 * ease);
+}
+
+/** Smoothly accordions a radiator wing cleanly into its armored stowage housing */
+export function applyRadiatorDeployPose(rig: RadiatorRig, deployFrac: number): void {
+  const t = Math.max(0, Math.min(1, deployFrac));
+  rig.deployFrac = t;
+  const ease = t * t * (3 - 2 * t);
+  rig.extendGroup.visible = ease > 0.015;
+  rig.extendGroup.scale.set(0.02 + 0.98 * ease, 0.34 + 0.66 * ease, 1.0);
 }

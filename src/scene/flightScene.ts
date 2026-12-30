@@ -19,6 +19,7 @@ import {
   getBodyHeliocentricState,
   getBodyStateRelativeParent,
   integrateOrbitVerlet,
+  latLonToWorldDir,
   makeOrbitPreset,
   OrbitalElements,
   OrbitPresetId,
@@ -47,7 +48,10 @@ import {
 } from '../types';
 import {
   applyLandingLegPose,
+  applyRadiatorDeployPose,
+  applySolarPanelDeployPose,
   BuiltPartHandles,
+  EngineGimbalRig,
   LandingLegRig,
 } from './partMeshes';
 import {
@@ -56,11 +60,16 @@ import {
   sampleTerrainAtWorldPos,
 } from './planetaryTerrain';
 import {
+  createExplosionFireballMaterial,
+  createExplosionShockwaveMaterial,
+  createJupiterAtmosphere,
   createPlanetaryAtmosphere,
+  ExplosionFireballUniforms,
+  JupiterAtmosphereMeshes,
   OpticalSunLensflare,
   PlanetaryAtmosphereMeshes,
 } from './shaders';
-import { getProceduralTextures } from './textures';
+import { getProceduralTextures, kelvinToEmissiveColor } from './textures';
 import {
   AssembledVessel,
   buildVesselObject,
@@ -87,7 +96,7 @@ export interface DestructionReport {
 }
 
 export interface CelestialScreenLabel {
-  id: BodyId;
+  id: BodyId | 'ship';
   name: string;
   distText: string;
   colorHex: string;
@@ -124,8 +133,13 @@ export interface FlightTelemetry {
   batteryMaxKWh: number;
   electricThrottleFactor: number;
   hasSolarPanels: boolean;
+  solarPanelsDeployed: boolean;
+  solarDeployFrac: number;
   solarFeatherMode: boolean;
   solarWindAngleDeg: number;
+  hasRadiators: boolean;
+  radiatorsDeployed: boolean;
+  radiatorDeployFrac: number;
 
   coreTempK: number;
   heatInKW: number;
@@ -203,6 +217,148 @@ interface DebrisPiece {
   rotVel: THREE.Vector3;
   lifeSec: number;
   maxLifeSec: number;
+  tempK: number;
+  coolRateK: number;
+  dragCoeff: number;
+}
+
+interface ExplosionFireballLobe {
+  mesh: THREE.Mesh;
+  uniforms: ExplosionFireballUniforms;
+  offsetDir: THREE.Vector3;
+  driftSpeed: number;
+  baseRadius: number;
+  maxScale: number;
+  delaySec: number;
+  durationSec: number;
+}
+
+interface ExplosionSparkBurst {
+  points: THREE.Points;
+  positions: Float32Array;
+  velocities: Float32Array;
+  colors: Float32Array;
+  tempsK: Float32Array;
+  count: number;
+  ageSec: number;
+  maxAgeSec: number;
+}
+
+interface VolumetricExplosionFX {
+  group: THREE.Group;
+  ageSec: number;
+  maxAgeSec: number;
+  lobes: ExplosionFireballLobe[];
+  coreFlash: THREE.Mesh;
+  coreBaseRadius: number;
+  shockRings: {
+    mesh: THREE.Mesh;
+    uniforms: { uProgress: { value: number }; uColor: { value: THREE.Color } };
+    maxScale: number;
+    durationSec: number;
+    billboard: boolean;
+  }[];
+  light: THREE.PointLight;
+  peakLightIntensity: number;
+  sparks: ExplosionSparkBurst;
+}
+
+// Cached realistic structural debris shard geometries + radial spark glow texture (zero GC spikes during blasts!)
+let cachedShardGeos: THREE.BufferGeometry[] | null = null;
+let cachedFireballGeo: THREE.IcosahedronGeometry | null = null;
+let cachedSparkTex: THREE.CanvasTexture | null = null;
+
+function getExplosionSharedAssets(): {
+  shardGeos: THREE.BufferGeometry[];
+  fireballGeo: THREE.IcosahedronGeometry;
+  sparkTex: THREE.CanvasTexture;
+} {
+  if (!cachedFireballGeo) {
+    cachedFireballGeo = new THREE.IcosahedronGeometry(1.0, 3);
+  }
+  if (!cachedSparkTex) {
+    const c = document.createElement('canvas');
+    c.width = 64;
+    c.height = 64;
+    const ctx = c.getContext('2d')!;
+    const g = ctx.createRadialGradient(32, 32, 1, 32, 32, 30);
+    g.addColorStop(0.0, 'rgba(255,255,255,1)');
+    g.addColorStop(0.28, 'rgba(255,235,190,0.92)');
+    g.addColorStop(0.65, 'rgba(255,140,40,0.35)');
+    g.addColorStop(1.0, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 64, 64);
+    cachedSparkTex = new THREE.CanvasTexture(c);
+  }
+  if (!cachedShardGeos) {
+    // 0: Curved torn fuselage hull arc plate (sheared cylindrical shell sector with jagged rim)
+    const hullArc = new THREE.CylinderGeometry(1.0, 1.04, 1.4, 10, 4, true, 0, 1.15);
+    const haPos = hullArc.getAttribute('position') as THREE.BufferAttribute;
+    for (let i = 0; i < haPos.count; i++) {
+      const vx = haPos.getX(i);
+      const vy = haPos.getY(i);
+      const vz = haPos.getZ(i);
+      const jag = Math.sin(vx * 7.3 + vy * 5.1) * 0.14 + Math.cos(vz * 8.9 - vy * 3.7) * 0.1;
+      haPos.setXYZ(i, vx * (1 + jag * 0.35), vy + jag * 0.42, vz * (1 + jag * 0.35));
+    }
+    hullArc.computeVertexNormals();
+
+    // 1: Crumpled torn Gold Kapton MLI foil sheet
+    const foilSheet = new THREE.PlaneGeometry(1.25, 0.95, 5, 4);
+    const fsPos = foilSheet.getAttribute('position') as THREE.BufferAttribute;
+    for (let i = 0; i < fsPos.count; i++) {
+      const vx = fsPos.getX(i);
+      const vy = fsPos.getY(i);
+      const crinkle = Math.sin(vx * 6.2 + vy * 4.8) * 0.18 + Math.cos(vx * 11.4 - vy * 9.2) * 0.11;
+      fsPos.setXYZ(i, vx * (0.88 + Math.abs(crinkle)), vy * (0.9 + crinkle * 0.3), crinkle);
+    }
+    foilSheet.computeVertexNormals();
+
+    // 2: Snapped & bent titanium structural truss strut / spar
+    const bentStrut = new THREE.BoxGeometry(0.18, 2.2, 0.22, 1, 6, 1);
+    const bsPos = bentStrut.getAttribute('position') as THREE.BufferAttribute;
+    for (let i = 0; i < bsPos.count; i++) {
+      const vx = bsPos.getX(i);
+      const vy = bsPos.getY(i);
+      const vz = bsPos.getZ(i);
+      const bend = vy > 0.15 ? (vy - 0.15) * (vy - 0.15) * 0.32 : 0;
+      bsPos.setXYZ(i, vx + bend, vy, vz + bend * 0.4);
+    }
+    bentStrut.computeVertexNormals();
+
+    // 3: Fractured cryogenic tank dome bulkhead wedge
+    const domeShard = new THREE.SphereGeometry(0.95, 8, 6, 0, 1.35, 0.35, 1.05);
+    const dsPos = domeShard.getAttribute('position') as THREE.BufferAttribute;
+    for (let i = 0; i < dsPos.count; i++) {
+      const vx = dsPos.getX(i);
+      const vy = dsPos.getY(i);
+      const vz = dsPos.getZ(i);
+      const warp = 1 + Math.sin(vx * 8.1 + vz * 6.7) * 0.11;
+      dsPos.setXYZ(i, vx * warp, vy * warp, vz * warp);
+    }
+    domeShard.computeVertexNormals();
+
+    // 4: Jagged charred TPS / alloy structural chunk
+    const alloyChunk = new THREE.DodecahedronGeometry(0.52, 0);
+    const acPos = alloyChunk.getAttribute('position') as THREE.BufferAttribute;
+    for (let i = 0; i < acPos.count; i++) {
+      const vx = acPos.getX(i);
+      const vy = acPos.getY(i);
+      const vz = acPos.getZ(i);
+      const sx = 1.25 + Math.sin(vx * 9 + vy * 5) * 0.35;
+      const sy = 0.45 + Math.cos(vy * 7 + vz * 11) * 0.22;
+      const sz = 0.95 + Math.sin(vz * 8 - vx * 6) * 0.32;
+      acPos.setXYZ(i, vx * sx, vy * sy, vz * sz);
+    }
+    alloyChunk.computeVertexNormals();
+
+    cachedShardGeos = [hullArc, foilSheet, bentStrut, domeShard, alloyChunk];
+  }
+  return {
+    shardGeos: cachedShardGeos,
+    fireballGeo: cachedFireballGeo,
+    sparkTex: cachedSparkTex,
+  };
 }
 
 interface DetachedPartBody {
@@ -228,13 +384,6 @@ interface DetachedPartBody {
   settledBodyFixedQuat: THREE.Quaternion;
   lifeSec: number;
   maxLifeSec: number;
-}
-
-interface LocalBlastFlash {
-  mesh: THREE.Mesh;
-  ageSec: number;
-  maxAgeSec: number;
-  baseRadius: number;
 }
 
 interface PerPartAeroSummary {
@@ -300,6 +449,13 @@ export class FlightSceneController {
   private vel: Vec3D = { x: 0, y: 0, z: -7640 };
   private metSec = 0;
   private lastPreset: OrbitPresetId = 'leo';
+  private lastCustomDrop: {
+    bodyId: BodyId;
+    latDeg: number;
+    lonDeg: number;
+    altitudeM: number;
+    ensureDaylight: boolean;
+  } | null = null;
 
   // Ship Attitude & Controls
   private shipQuat = new THREE.Quaternion();
@@ -311,7 +467,11 @@ export class FlightSceneController {
   private sasHoldQuat = new THREE.Quaternion();
   private velocityMode: VelocityDisplayMode = 'orbital';
   private mapView = false;
+  private solarPanelsDeployed = true;
+  private solarDeployFrac = 1;
   private solarFeatherMode = false;
+  private radiatorsDeployed = true;
+  private radiatorDeployFrac = 1;
   private landingGearDeployed = false;
   private gearDeployFrac = 0;
   private chutesArmed = false;
@@ -363,11 +523,11 @@ export class FlightSceneController {
   private skyboxMesh: THREE.Mesh;
   private bodyMeshes: Record<BodyId, THREE.Group>;
   private atmosphereShaders: Partial<Record<BodyId, PlanetaryAtmosphereMeshes>> = {};
+  private jupiterAtmosphere: JupiterAtmosphereMeshes | null = null;
   private earthClouds: THREE.Mesh | null = null;
   private orbitLine: THREE.Line;
   private mapReferenceOrbits: THREE.Group;
   private planetOrbitRings: Partial<Record<'moon' | 'earth' | 'mars' | 'jupiter', THREE.Line>> = {};
-  private mapShipBeacon: THREE.Mesh;
 
   // Ship Scene Objects
   private shipSunLight: THREE.DirectionalLight;
@@ -399,10 +559,7 @@ export class FlightSceneController {
   private debrisPieces: DebrisPiece[] = [];
   private detachedBodies: DetachedPartBody[] = [];
   private hadDetachedParts = false;
-  private localFlashes: LocalBlastFlash[] = [];
-  private blastFlash: THREE.Mesh | null = null;
-  private blastShockRing: THREE.Mesh | null = null;
-  private blastAgeSec = 0;
+  private explosions: VolumetricExplosionFX[] = [];
 
   private lastTelemetry: FlightTelemetry | null = null;
 
@@ -418,10 +575,11 @@ export class FlightSceneController {
     this.celestialCamera = new THREE.PerspectiveCamera(50, aspect, 0.005, 4_000_000_000);
     this.celestialCamera.position.set(0, 0, 0);
 
-    this.celestialAmbientLight = new THREE.HemisphereLight(0x88b4e6, 0x0d1320, 0.25);
+    // Realistic deep-space planetary lighting: pitch-dark nightsides with crisp high-contrast solar irradiance
+    this.celestialAmbientLight = new THREE.HemisphereLight(0x1a2436, 0x050810, 0.022);
     this.celestialScene.add(this.celestialAmbientLight);
 
-    this.celestialSunLight = new THREE.DirectionalLight(0xffffff, 3.1);
+    this.celestialSunLight = new THREE.DirectionalLight(0xfffcf5, 3.55);
     this.celestialSunLight.position.set(1000, 100, 0);
     this.celestialScene.add(this.celestialSunLight);
 
@@ -447,29 +605,22 @@ export class FlightSceneController {
     this.celestialScene.add(this.mapReferenceOrbits);
     this.initPlanetOrbitRings();
 
-    this.mapShipBeacon = new THREE.Mesh(
-      new THREE.OctahedronGeometry(4.5, 0),
-      new THREE.MeshBasicMaterial({ color: 0x32e88a })
-    );
-    this.mapShipBeacon.visible = false;
-    this.celestialScene.add(this.mapShipBeacon);
-
-    // 2. Local Spacecraft Scene + Dedicated Ship Camera (Tight Local Frustum + 3-Tier Procedural Terrain LOD!)
+    // 2. Local Spacecraft Scene + Dedicated Ship Camera (Log-depth Frustum extending past planetary horizon!)
     this.shipScene = new THREE.Scene();
-    this.shipCamera = new THREE.PerspectiveCamera(50, aspect, 0.15, 180_000);
+    this.shipCamera = new THREE.PerspectiveCamera(50, aspect, 0.15, 2_800_000);
     this.shipCamera.position.set(28, 16, 36);
 
     this.terrainLOD = new PlanetaryTerrainLOD();
     this.shipScene.add(this.terrainLOD.group);
 
-    this.shipAmbientLight = new THREE.HemisphereLight(0x88b4e6, 0x101828, 0.42);
+    this.shipAmbientLight = new THREE.HemisphereLight(0x101828, 0x060910, 0.12);
     this.shipScene.add(this.shipAmbientLight);
 
-    this.shipSunLight = new THREE.DirectionalLight(0xffffff, 3.1);
+    this.shipSunLight = new THREE.DirectionalLight(0xfffdf8, 3.45);
     this.shipSunLight.position.set(1000, 100, 0);
     this.shipScene.add(this.shipSunLight);
 
-    this.camLocalProxy = new THREE.PerspectiveCamera(50, aspect, 0.15, 180_000);
+    this.camLocalProxy = new THREE.PerspectiveCamera(50, aspect, 0.15, 2_800_000);
     this.camLocalProxy.position.set(28, 16, 36);
 
     this.controls = new OrbitControls(this.camLocalProxy, rendererDom);
@@ -677,19 +828,21 @@ export class FlightSceneController {
     const earthMat = new THREE.MeshPhongMaterial({
       map: tex.planetEarth,
       normalMap: tex.planetEarthNormal,
-      normalScale: new THREE.Vector2(0.55, 0.55),
+      normalScale: new THREE.Vector2(0.65, 0.65),
       specularMap: tex.planetEarthSpecular,
-      specular: new THREE.Color(0x4e7ab5),
-      shininess: 26,
+      specular: new THREE.Color(0x5282c2),
+      shininess: 32,
     });
     earthGroup.add(new THREE.Mesh(highSphereGeo, earthMat));
 
     const clouds = new THREE.Mesh(
       new THREE.SphereGeometry(1.0055, 96, 64),
       new THREE.MeshLambertMaterial({
+        color: 0xffffff,
         map: tex.planetEarthClouds,
+        alphaMap: tex.planetEarthClouds,
         transparent: true,
-        opacity: 0.86,
+        opacity: 0.9,
         depthWrite: false,
       })
     );
@@ -713,9 +866,9 @@ export class FlightSceneController {
         new THREE.MeshStandardMaterial({
           map: tex.planetMoon,
           bumpMap: tex.planetMoon,
-          bumpScale: 0.014,
-          roughness: 0.94,
-          metalness: 0.02,
+          bumpScale: 0.015,
+          roughness: 0.96,
+          metalness: 0.01,
         })
       )
     );
@@ -728,9 +881,9 @@ export class FlightSceneController {
         new THREE.MeshStandardMaterial({
           map: tex.planetMars,
           bumpMap: tex.planetMars,
-          bumpScale: 0.009,
-          roughness: 0.88,
-          metalness: 0.03,
+          bumpScale: 0.01,
+          roughness: 0.9,
+          metalness: 0.01,
         })
       )
     );
@@ -743,26 +896,11 @@ export class FlightSceneController {
     marsGroup.add(marsAtmo.surfaceHazeMesh, marsAtmo.haloMesh);
     this.atmosphereShaders.mars = marsAtmo;
 
-    // 4. Jupiter
+    // 4. Jupiter — Unified Banded Deep-Atmosphere Gas Giant Shader (colored bands ARE the atmosphere!)
     const jupiterGroup = new THREE.Group();
-    jupiterGroup.add(
-      new THREE.Mesh(
-        highSphereGeo,
-        new THREE.MeshStandardMaterial({
-          map: tex.planetJupiter,
-          roughness: 0.78,
-          metalness: 0.02,
-        })
-      )
-    );
-    const jupAtmo = createPlanetaryAtmosphere({
-      atmoScale: 1.042,
-      rayleighHex: 0xd9b37c,
-      sunsetHex: 0xe87b46,
-      intensity: 0.72,
-    });
-    jupiterGroup.add(jupAtmo.surfaceHazeMesh, jupAtmo.haloMesh);
-    this.atmosphereShaders.jupiter = jupAtmo;
+    const jupAtmo = createJupiterAtmosphere(tex.planetJupiter);
+    jupiterGroup.add(jupAtmo.cloudDeckMesh, jupAtmo.limbHaloMesh);
+    this.jupiterAtmosphere = jupAtmo;
 
     // 5. Pure-White Blazing Sun Sphere
     const sunGroup = new THREE.Group();
@@ -787,10 +925,7 @@ export class FlightSceneController {
     }
     this.debrisPieces = [];
     this.detachedBodies = [];
-    this.localFlashes = [];
-    this.blastFlash = null;
-    this.blastShockRing = null;
-    this.blastAgeSec = 0;
+    this.explosions = [];
   }
 
   private getLiveDryMassKg(): number {
@@ -856,26 +991,237 @@ export class FlightSceneController {
     return Math.max(0, Math.min(1, (massKg - remaining) / massKg));
   }
 
-  private spawnLocalPartBlast(worldOrigin: THREE.Vector3, radiusM: number, cause: DestructionReport['cause']): void {
-    const r = Math.max(1.2, Math.min(5.0, radiusM));
-    const mesh = new THREE.Mesh(
-      new THREE.SphereGeometry(r, 16, 12),
+  private spawnVolumetricExplosion(
+    worldOrigin: THREE.Vector3,
+    radiusM: number,
+    cause: DestructionReport['cause'],
+    isMajor = false
+  ): void {
+    const assets = getExplosionSharedAssets();
+    const r = Math.max(1.2, Math.min(isMajor ? 10.5 : 5.5, radiusM));
+    const isThermal = cause === 'thermal';
+    const fxGroup = new THREE.Group();
+    fxGroup.position.copy(worldOrigin);
+
+    const lobes: ExplosionFireballLobe[] = [];
+    const lobeCount = isMajor ? 8 : 3;
+    let maxAge = isMajor ? 7.8 : 2.8;
+
+    for (let i = 0; i < lobeCount; i++) {
+      const { material, uniforms } = createExplosionFireballMaterial(
+        Math.random() * 100 + i * 13.7,
+        isThermal
+      );
+      const mesh = new THREE.Mesh(assets.fireballGeo, material);
+      const dir =
+        i === 0
+          ? new THREE.Vector3(0, 0, 0)
+          : new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize();
+      const baseR = i === 0 ? r * 0.85 : r * (0.48 + Math.random() * 0.42);
+      const duration = (isMajor ? 4.8 : 1.9) + Math.random() * (isMajor ? 2.6 : 0.9);
+      const delay = i === 0 ? 0 : Math.random() * (isMajor ? 0.65 : 0.12);
+      mesh.scale.setScalar(0.01);
+      fxGroup.add(mesh);
+      lobes.push({
+        mesh,
+        uniforms,
+        offsetDir: dir,
+        driftSpeed: i === 0 ? 0 : (isMajor ? 3.8 : 2.4) + Math.random() * (isMajor ? 5.2 : 3.2),
+        baseRadius: baseR,
+        maxScale: isMajor ? 4.2 + Math.random() * 1.8 : 2.6 + Math.random() * 1.0,
+        delaySec: delay,
+        durationSec: duration,
+      });
+      maxAge = Math.max(maxAge, delay + duration + 0.25);
+    }
+
+    // Blinding incandescent initial flash sphere
+    const coreFlash = new THREE.Mesh(
+      new THREE.SphereGeometry(1, 18, 14),
       new THREE.MeshBasicMaterial({
-        color: cause === 'thermal' ? 0xff7626 : 0xffb340,
+        color: isThermal ? 0xffe4aa : 0xfff8e2,
         transparent: true,
-        opacity: 0.92,
+        opacity: 1.0,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
       })
     );
-    mesh.position.copy(worldOrigin);
-    this.debrisGroup.add(mesh);
-    this.localFlashes.push({
-      mesh,
-      ageSec: 0,
-      maxAgeSec: 0.75,
-      baseRadius: r,
+    coreFlash.scale.setScalar(r * 0.85);
+    fxGroup.add(coreFlash);
+
+    // Expanding turbulent plasma/vapor shockwave rings
+    const shockRings: VolumetricExplosionFX['shockRings'] = [];
+    const ringCount = isMajor ? 2 : 1;
+    for (let i = 0; i < ringCount; i++) {
+      const { material, uniforms } = createExplosionShockwaveMaterial(
+        isThermal ? 0xff9d4a : i === 0 ? 0xffe2a8 : 0xff8a3c
+      );
+      const ringMesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material);
+      if (i === 1) {
+        ringMesh.rotation.set(Math.random() * Math.PI, Math.random() * Math.PI, 0);
+      }
+      fxGroup.add(ringMesh);
+      shockRings.push({
+        mesh: ringMesh,
+        uniforms,
+        maxScale: r * (isMajor ? 9.5 - i * 2.2 : 5.2),
+        durationSec: isMajor ? 1.35 + i * 0.35 : 0.72,
+        billboard: i === 0,
+      });
+    }
+
+    // Dynamic blast illumination light lighting nearby intact ship modules & debris!
+    const peakLight = isMajor ? 75 : 32;
+    const light = new THREE.PointLight(isThermal ? 0xff8830 : 0xffbe66, peakLight, r * 28, 1.5);
+    fxGroup.add(light);
+
+    // Ballistic glowing incandescent spark/ember burst (THREE.Points with soft additive glow!)
+    const sparkCount = isMajor ? 140 : 48;
+    const sPos = new Float32Array(sparkCount * 3);
+    const sVel = new Float32Array(sparkCount * 3);
+    const sCol = new Float32Array(sparkCount * 3);
+    const sTemp = new Float32Array(sparkCount);
+    for (let i = 0; i < sparkCount; i++) {
+      const dir = new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize();
+      const spd = (isMajor ? 14 : 9) + Math.random() * (isMajor ? 48 : 26);
+      sPos[i * 3] = dir.x * r * 0.25;
+      sPos[i * 3 + 1] = dir.y * r * 0.25;
+      sPos[i * 3 + 2] = dir.z * r * 0.25;
+      sVel[i * 3] = dir.x * spd;
+      sVel[i * 3 + 1] = dir.y * spd;
+      sVel[i * 3 + 2] = dir.z * spd;
+      sTemp[i] = 1750 + Math.random() * 1400;
+      sCol[i * 3] = 1.0;
+      sCol[i * 3 + 1] = 0.92;
+      sCol[i * 3 + 2] = 0.72;
+    }
+    const sparkGeo = new THREE.BufferGeometry();
+    sparkGeo.setAttribute('position', new THREE.BufferAttribute(sPos, 3));
+    sparkGeo.setAttribute('color', new THREE.BufferAttribute(sCol, 3));
+    const sparkMat = new THREE.PointsMaterial({
+      size: isMajor ? 0.85 : 0.55,
+      map: assets.sparkTex,
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.96,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      sizeAttenuation: true,
     });
+    const sparkPoints = new THREE.Points(sparkGeo, sparkMat);
+    sparkPoints.frustumCulled = false;
+    fxGroup.add(sparkPoints);
+
+    this.debrisGroup.add(fxGroup);
+    this.explosions.push({
+      group: fxGroup,
+      ageSec: 0,
+      maxAgeSec: maxAge,
+      lobes,
+      coreFlash,
+      coreBaseRadius: r * 0.85,
+      shockRings,
+      light,
+      peakLightIntensity: peakLight,
+      sparks: {
+        points: sparkPoints,
+        positions: sPos,
+        velocities: sVel,
+        colors: sCol,
+        tempsK: sTemp,
+        count: sparkCount,
+        ageSec: 0,
+        maxAgeSec: maxAge * 0.95,
+      },
+    });
+  }
+
+  private spawnLocalPartBlast(worldOrigin: THREE.Vector3, radiusM: number, cause: DestructionReport['cause']): void {
+    this.spawnVolumetricExplosion(worldOrigin, radiusM, cause, false);
+  }
+
+  private spawnRealisticDebrisShards(
+    origin: THREE.Vector3,
+    spreadRadius: number,
+    spreadHeight: number,
+    count: number,
+    biasDir: THREE.Vector3 | null,
+    biasSpeedMin: number,
+    biasSpeedRand: number,
+    radialSpeedMin: number,
+    radialSpeedRand: number,
+    hotFraction: number,
+    maxLifeSec: number
+  ): void {
+    const assets = getExplosionSharedAssets();
+    const tex = getProceduralTextures();
+    // Realistic multi-material aerospace wreckage palette (hull panels, scorched alloy, gold Kapton MLI, dark carbon struts, tank alloy)
+    const shardPresets = [
+      { geoIdx: 0, color: 0xcad3df, map: tex.hullPanel, metal: 0.58, rough: 0.42, drag: 0.24, doubleSide: true },
+      { geoIdx: 1, color: 0xe6b532, map: tex.goldFoil, metal: 0.92, rough: 0.24, drag: 0.68, doubleSide: true },
+      { geoIdx: 2, color: 0x3b4454, map: null, metal: 0.82, rough: 0.36, drag: 0.18, doubleSide: false },
+      { geoIdx: 3, color: 0xadb8c8, map: tex.hullPanel, metal: 0.72, rough: 0.34, drag: 0.28, doubleSide: true },
+      { geoIdx: 4, color: 0x2a2f38, map: tex.tpsTiles, metal: 0.42, rough: 0.68, drag: 0.15, doubleSide: false },
+    ];
+
+    for (let i = 0; i < count; i++) {
+      const preset = shardPresets[i % shardPresets.length];
+      const isHot = Math.random() < hotFraction;
+      const startTempK = isHot ? 1150 + Math.random() * 820 : 310;
+      const emCol = new THREE.Color();
+      kelvinToEmissiveColor(startTempK, emCol);
+
+      const mat = new THREE.MeshStandardMaterial({
+        color: preset.color,
+        map: preset.map ?? undefined,
+        emissive: emCol,
+        emissiveIntensity: isHot ? 1.85 : 0,
+        metalness: preset.metal,
+        roughness: preset.rough,
+        side: preset.doubleSide ? THREE.DoubleSide : THREE.FrontSide,
+      });
+
+      const mesh = new THREE.Mesh(assets.shardGeos[preset.geoIdx], mat);
+      const scaleBase = (0.35 + Math.random() * 0.95) * Math.min(1.6, Math.max(0.65, spreadRadius * 0.35));
+      mesh.scale.set(
+        scaleBase * (0.75 + Math.random() * 0.6),
+        scaleBase * (0.75 + Math.random() * 0.6),
+        scaleBase * (0.75 + Math.random() * 0.6)
+      );
+      mesh.rotation.set(Math.random() * 6.28, Math.random() * 6.28, Math.random() * 6.28);
+
+      const localOff = new THREE.Vector3(
+        (Math.random() - 0.5) * spreadRadius * 1.4,
+        (Math.random() - 0.5) * spreadHeight,
+        (Math.random() - 0.5) * spreadRadius * 1.4
+      );
+      mesh.position.copy(origin).add(localOff);
+
+      const outDir = localOff.lengthSq() > 0.04
+        ? localOff.clone().normalize()
+        : new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize();
+      // Mix outward blast radial velocity with directional breakup/slipstream bias
+      const vel = outDir.multiplyScalar(radialSpeedMin + Math.random() * radialSpeedRand);
+      if (biasDir && biasDir.lengthSq() > 0.1) {
+        vel.addScaledVector(biasDir, biasSpeedMin + Math.random() * biasSpeedRand);
+      }
+
+      this.debrisGroup.add(mesh);
+      this.debrisPieces.push({
+        mesh,
+        vel,
+        rotVel: new THREE.Vector3(
+          (Math.random() - 0.5) * 9.5,
+          (Math.random() - 0.5) * 9.5,
+          (Math.random() - 0.5) * 9.5
+        ),
+        lifeSec: 0,
+        maxLifeSec,
+        tempK: startTempK,
+        coolRateK: 130 + Math.random() * 140,
+        dragCoeff: preset.drag,
+      });
+    }
   }
 
   private spawnPartBreakoffDebris(
@@ -888,60 +1234,25 @@ export class FlightSceneController {
     if (aftDir.lengthSq() > 1e-6) aftDir.normalize();
     else aftDir.set(0, 1, 0);
 
-    const pieces = isMajor ? 14 : 8;
-    const palette = [0xd6dde8, 0x455064, 0xd8a832, 0xff6b24, 0x2a54a8];
+    const pieces = isMajor ? 22 : 12;
+    this.spawnRealisticDebrisShards(
+      worldOrigin,
+      Math.max(1.8, part.radiusM * 1.15),
+      Math.max(1.6, part.heightM * 0.65),
+      pieces,
+      aftDir,
+      isMajor ? 5 : 11,
+      isMajor ? 12 : 18,
+      isMajor ? 6 : 3.5,
+      isMajor ? 16 : 9,
+      isMajor ? 0.68 : 0.45,
+      11.0
+    );
+  }
 
-    for (let i = 0; i < pieces; i++) {
-      const geo =
-        isMajor && i % 3 === 0
-          ? new THREE.CylinderGeometry(
-              0.25 + Math.random() * 0.65,
-              0.25 + Math.random() * 0.65,
-              0.6 + Math.random() * 1.8,
-              7
-            )
-          : new THREE.BoxGeometry(
-              0.45 + Math.random() * 1.4,
-              0.16 + Math.random() * 0.65,
-              0.4 + Math.random() * 1.2
-            );
-      const mat = new THREE.MeshStandardMaterial({
-        color: palette[i % palette.length],
-        emissive: new THREE.Color(0xff6b24),
-        emissiveIntensity: isMajor ? 2.2 : 1.7,
-        metalness: 0.62,
-        roughness: 0.4,
-      });
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.position.copy(worldOrigin).add(
-        new THREE.Vector3(
-          (Math.random() - 0.5) * Math.max(2.0, part.radiusM * 1.2),
-          (Math.random() - 0.5) * Math.max(2.0, part.heightM * 0.6),
-          (Math.random() - 0.5) * Math.max(2.0, part.radiusM * 1.2)
-        )
-      );
-      const driftVel = aftDir
-        .clone()
-        .multiplyScalar((isMajor ? 6 : 12) + Math.random() * (isMajor ? 14 : 20))
-        .add(
-          new THREE.Vector3(
-            (Math.random() - 0.5) * (isMajor ? 14 : 8),
-            (Math.random() - 0.5) * (isMajor ? 14 : 8),
-            (Math.random() - 0.5) * (isMajor ? 14 : 8)
-          )
-        );
-      this.debrisGroup.add(mesh);
-      this.debrisPieces.push({
-        mesh,
-        vel: driftVel,
-        rotVel: new THREE.Vector3(
-          (Math.random() - 0.5) * 8,
-          (Math.random() - 0.5) * 8,
-          (Math.random() - 0.5) * 8
-        ),
-        lifeSec: 0,
-        maxLifeSec: 7.5,
-      });
+  private setPartReentryVisible(part: FlightPartHandle, visible: boolean): void {
+    for (let i = 0; i < part.reentryMeshes.length; i++) {
+      part.reentryMeshes[i].visible = visible;
     }
   }
 
@@ -982,7 +1293,7 @@ export class FlightSceneController {
     if (target.detached || !this.vessel) return;
     target.detached = true;
     this.hadDetachedParts = true;
-    if (target.reentryGroup) target.reentryGroup.visible = false;
+    this.setPartReentryVisible(target, false);
     this.stripDestroyedPartResources(target);
 
     // Silence any engine plumes, RCS plumes, and ship-driven radiator glow on THIS detached copy only
@@ -1098,7 +1409,7 @@ export class FlightSceneController {
     this.hadDetachedParts = true;
     part.anchorGroup.visible = false;
     part.unitGroup.visible = false;
-    if (part.reentryGroup) part.reentryGroup.visible = false;
+    this.setPartReentryVisible(part, false);
     this.stripDestroyedPartResources(part);
 
     for (const pl of part.plumes) {
@@ -1274,7 +1585,7 @@ export class FlightSceneController {
     if (this.vessel) {
       this.vessel.root.visible = false;
       for (const p of this.vessel.flightParts) {
-        if (p.reentryGroup) p.reentryGroup.visible = false;
+        this.setPartReentryVisible(p, false);
         if (p.rcsRig) {
           for (const nz of p.rcsRig.nozzles) {
             nz.plumeGroup.visible = false;
@@ -1299,84 +1610,43 @@ export class FlightSceneController {
     };
 
     this.clearDebris();
-    this.blastAgeSec = 0;
-
-    const flashColor = cause === 'thermal' ? 0xff7024 : 0xffaa38;
-    this.blastFlash = new THREE.Mesh(
-      new THREE.SphereGeometry(5.5, 24, 18),
-      new THREE.MeshBasicMaterial({
-        color: flashColor,
-        transparent: true,
-        opacity: 0.95,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      })
-    );
-    this.debrisGroup.add(this.blastFlash);
-
-    this.blastShockRing = new THREE.Mesh(
-      new THREE.RingGeometry(3.0, 5.8, 44),
-      new THREE.MeshBasicMaterial({
-        color: 0xffe4a3,
-        transparent: true,
-        opacity: 0.9,
-        side: THREE.DoubleSide,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      })
-    );
-    this.blastShockRing.lookAt(this.shipCamera.position);
-    this.debrisGroup.add(this.blastShockRing);
 
     const h = this.vessel ? this.vessel.totalHeightM : 28;
-    const debrisColors = [0xd6dde8, 0x3b4454, 0xd8a832, 0xff7024, 0x5c687c];
-    for (let i = 0; i < 46; i++) {
-      const isHot = i % 2 === 0 || cause === 'thermal';
-      const geo =
-        i % 3 === 0
-          ? new THREE.BoxGeometry(
-              0.9 + Math.random() * 2.6,
-              0.5 + Math.random() * 1.6,
-              0.6 + Math.random() * 2.1
-            )
-          : new THREE.CylinderGeometry(
-              0.35 + Math.random() * 1.1,
-              0.35 + Math.random() * 1.1,
-              1.0 + Math.random() * 3.2,
-              8
-            );
-      const mat = new THREE.MeshStandardMaterial({
-        color: debrisColors[i % debrisColors.length],
-        emissive: isHot ? new THREE.Color(0xff5a1a) : new THREE.Color(0x000000),
-        emissiveIntensity: isHot ? 2.1 : 0,
-        metalness: 0.65,
-        roughness: 0.4,
-      });
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.position.set(
-        (Math.random() - 0.5) * 6,
-        (Math.random() - 0.5) * h * 0.7,
-        (Math.random() - 0.5) * 6
-      );
-      const speed = 2.2 + Math.random() * 9.5;
-      const dir = new THREE.Vector3(
-        Math.random() - 0.5,
-        Math.random() - 0.5,
-        Math.random() - 0.5
-      ).normalize();
-      this.debrisGroup.add(mesh);
-      this.debrisPieces.push({
-        mesh,
-        vel: dir.multiplyScalar(speed),
-        rotVel: new THREE.Vector3(
-          (Math.random() - 0.5) * 3.6,
-          (Math.random() - 0.5) * 3.6,
-          (Math.random() - 0.5) * 3.6
-        ),
-        lifeSec: 0,
-        maxLifeSec: Infinity,
-      });
-    }
+    const blastRadius = Math.max(4.4, Math.min(11.0, h * 0.28));
+    // Bias upward off ground plane when crashing on a planetary surface so fireball & shards erupt visibly above the terrain!
+    const activeBody = CELESTIAL_BODIES[this.bodyId];
+    const rMagNow = Math.max(1, vLen(this.pos));
+    const isSurfaceImpact =
+      bodyHasSolidTerrain(this.bodyId) && rMagNow - activeBody.radiusM < 25_000;
+    const localUp = isSurfaceImpact
+      ? new THREE.Vector3(this.pos.x / rMagNow, this.pos.y / rMagNow, this.pos.z / rMagNow)
+      : new THREE.Vector3(0, 1, 0);
+    const blastCenter = isSurfaceImpact ? localUp.clone().multiplyScalar(2.8) : new THREE.Vector3(0, 0, 0);
+
+    this.spawnVolumetricExplosion(blastCenter, blastRadius, cause, true);
+    // Secondary sympathetic propellant-tank detonation offset along the wreckage!
+    const secOff = blastCenter.clone().add(
+      new THREE.Vector3(
+        (Math.random() - 0.5) * 4.5,
+        (Math.random() - 0.5) * 3.5,
+        (Math.random() - 0.5) * 4.5
+      )
+    );
+    this.spawnVolumetricExplosion(secOff, blastRadius * 0.78, cause, false);
+
+    this.spawnRealisticDebrisShards(
+      blastCenter,
+      Math.max(4.5, h * 0.24),
+      isSurfaceImpact ? 4.0 : h * 0.68,
+      64,
+      isSurfaceImpact ? localUp : null,
+      isSurfaceImpact ? 7.5 : 0,
+      isSurfaceImpact ? 14.0 : 0,
+      5.0,
+      18.5,
+      cause === 'thermal' ? 0.85 : 0.72,
+      Infinity
+    );
   }
 
   launchBlueprint(blueprint: SpacecraftBlueprint, cutaway: boolean): void {
@@ -1414,7 +1684,11 @@ export class FlightSceneController {
     this.skinTempK = 285;
     this.cumulativeDoseMSv = 0;
     this.speActive = false;
+    this.solarPanelsDeployed = true;
+    this.solarDeployFrac = 1;
     this.solarFeatherMode = false;
+    this.radiatorsDeployed = true;
+    this.radiatorDeployFrac = 1;
     this.landingGearDeployed = false;
     this.gearDeployFrac = 0;
     this.chutesArmed = false;
@@ -1641,9 +1915,34 @@ export class FlightSceneController {
     this.vasimrMode = Math.max(0, Math.min(1, mode));
   }
 
+  toggleSolarPanelsDeploy(): boolean {
+    if (
+      !this.isInputAllowed() ||
+      !this.vessel ||
+      !this.vessel.flightParts.some((p) => !p.detached && Boolean(p.solarRig))
+    ) {
+      return this.solarPanelsDeployed;
+    }
+    this.solarPanelsDeployed = !this.solarPanelsDeployed;
+    return this.solarPanelsDeployed;
+  }
+
+  toggleRadiatorsDeploy(): boolean {
+    if (
+      !this.isInputAllowed() ||
+      !this.vessel ||
+      !this.vessel.flightParts.some((p) => !p.detached && Boolean(p.radiatorRig))
+    ) {
+      return this.radiatorsDeployed;
+    }
+    this.radiatorsDeployed = !this.radiatorsDeployed;
+    return this.radiatorsDeployed;
+  }
+
   toggleSolarFeatherMode(): boolean {
     if (
       !this.isInputAllowed() ||
+      !this.solarPanelsDeployed ||
       !this.vessel ||
       !this.vessel.flightParts.some((p) => !p.detached && Boolean(p.solarPivot))
     ) {
@@ -1778,15 +2077,61 @@ export class FlightSceneController {
       this.propCurrent = { ...this.propMax };
       this.batteryKWh = this.batteryMaxKWh;
     }
+    if (this.lastCustomDrop) {
+      const d = this.lastCustomDrop;
+      this.dropAtCoordinates(d.bodyId, d.latDeg, d.lonDeg, d.altitudeM, d.ensureDaylight);
+      return;
+    }
     this.insertOrbit(this.lastPreset);
   }
 
   insertOrbit(preset: OrbitPresetId): void {
     this.lastPreset = preset;
-    const state = makeOrbitPreset(preset, this.metSec);
+    this.lastCustomDrop = null;
+    let state = makeOrbitPreset(preset, this.metSec);
+
+    // For scenic planetary landing / canyon descent presets, ensure the landmark is in sunlit morning/daylight
+    // even if the player previously time-warped many hours into the planet's nightside!
+    if (preset === 'earth-descent' || preset === 'mars-descent' || preset === 'lunar-landing') {
+      const b = CELESTIAL_BODIES[state.bodyId];
+      if (Math.abs(b.rotationRadS) > 1e-9) {
+        const bodyHelio = getBodyHeliocentricState(state.bodyId, this.metSec).pos;
+        const sunDir = vNorm(vScale(bodyHelio, -1));
+        const posDir = vNorm(state.pos);
+        const sunDot = vDot(posDir, sunDir);
+        if (sunDot < 0.34) {
+          // Solve minimal forward rotation around +Y to place landmark ~30° sunlit morning side!
+          const curAz = Math.atan2(posDir.z, posDir.x);
+          const sunAz = Math.atan2(sunDir.z, sunDir.x);
+          const desiredAz = sunAz + 0.58; // Crisp sunlit ~33° off sub-solar for dramatic canyon wall shadows!
+          let dRot = curAz - desiredAz;
+          while (dRot < 0) dRot += Math.PI * 2;
+          dRot = dRot % (Math.PI * 2);
+          this.metSec += dRot / b.rotationRadS;
+          state = makeOrbitPreset(preset, this.metSec);
+        }
+      }
+    }
+
     this.bodyId = state.bodyId;
     this.pos = state.pos;
     this.vel = state.vel;
+
+    // Ensure low-altitude descent presets ALWAYS clear real NASA DEM mountain peaks safely!
+    if (
+      bodyHasSolidTerrain(this.bodyId) &&
+      (preset === 'earth-descent' || preset === 'mars-descent' || preset === 'lunar-landing')
+    ) {
+      const b = CELESTIAL_BODIES[this.bodyId];
+      const rotY = b.rotationRadS * this.metSec;
+      const surf = sampleTerrainAtWorldPos(this.bodyId, this.pos, rotY);
+      const minAgl = preset === 'lunar-landing' ? 1_800 : 2_800;
+      const curR = vLen(this.pos);
+      const minSafeR = b.radiusM + surf.elevationM + minAgl;
+      if (curR < minSafeR) {
+        this.pos = vScale(vNorm(this.pos), minSafeR);
+      }
+    }
     this.throttle = 0;
     this.timeWarp = 1;
     this.angularVel.set(0, 0, 0);
@@ -1844,7 +2189,13 @@ export class FlightSceneController {
         p.heatFluxKWm2 = 0;
         p.anchorGroup.visible = true;
         p.unitGroup.visible = true;
-        if (p.reentryGroup) p.reentryGroup.visible = false;
+        this.setPartReentryVisible(p, false);
+        if (p.solarRig) {
+          applySolarPanelDeployPose(p.solarRig, this.solarDeployFrac);
+        }
+        if (p.radiatorRig) {
+          applyRadiatorDeployPose(p.radiatorRig, this.radiatorDeployFrac);
+        }
         if (p.landingLegRig) {
           p.landingLegRig.compressionM = 0;
           applyLandingLegPose(p.landingLegRig, this.gearDeployFrac);
@@ -1890,6 +2241,159 @@ export class FlightSceneController {
       this.camFrameQuat.copy(this.getFrameQuatFor(eff));
       this.camRollOffsetQuat.identity();
     }
+  }
+
+  /**
+   * Drops the spacecraft directly over any planet at exact geographic (latDeg, lonDeg) and
+   * target altitude above real DEM terrain (AGL) with matching surface co-rotation velocity!
+   */
+  dropAtCoordinates(
+    bodyId: BodyId,
+    latDeg: number,
+    lonDeg: number,
+    altitudeM: number,
+    ensureDaylight = true
+  ): { actualAltAglM: number; terrainElevM: number } {
+    const safeBody: BodyId = CELESTIAL_BODIES[bodyId] && bodyId !== 'sun' ? bodyId : 'earth';
+    const clampedLat = Math.max(-89.9, Math.min(89.9, latDeg));
+    const clampedLon = Math.max(-180, Math.min(180, lonDeg));
+    const targetAltM = Math.max(0, altitudeM);
+    this.lastCustomDrop = {
+      bodyId: safeBody,
+      latDeg: clampedLat,
+      lonDeg: clampedLon,
+      altitudeM: targetAltM,
+      ensureDaylight,
+    };
+
+    const b = CELESTIAL_BODIES[safeBody];
+    if (ensureDaylight && Math.abs(b.rotationRadS) > 1e-9 && Math.abs(clampedLat) < 86) {
+      const dir0 = latLonToWorldDir(clampedLat, clampedLon, b.rotationRadS * this.metSec);
+      const bodyHelio = getBodyHeliocentricState(safeBody, this.metSec).pos;
+      const sunDir = vNorm(vScale(bodyHelio, -1));
+      if (vDot(dir0, sunDir) < 0.34) {
+        const curAz = Math.atan2(dir0.z, dir0.x);
+        const sunAz = Math.atan2(sunDir.z, sunDir.x);
+        const desiredAz = sunAz + 0.56; // Sunlit ~32° morning angle for dramatic terrain shadows
+        let dRot = curAz - desiredAz;
+        while (dRot < 0) dRot += Math.PI * 2;
+        dRot = dRot % (Math.PI * 2);
+        this.metSec += dRot / b.rotationRadS;
+      }
+    }
+
+    const rotY = b.rotationRadS * this.metSec;
+    for (const bid of ['earth', 'moon', 'mars', 'jupiter'] as BodyId[]) {
+      this.bodyMeshes[bid].rotation.y = CELESTIAL_BODIES[bid].rotationRadS * this.metSec;
+    }
+
+    this.bodyId = safeBody;
+    this.throttle = 0;
+    this.timeWarp = 1;
+    this.angularVel.set(0, 0, 0);
+
+    this.destroyed = false;
+    this.softLanded = false;
+    this.landedBodyFixedPos = null;
+    this.inGroundContact = false;
+    this.chutesArmed = false;
+    this.destructionReport = null;
+    this.skinTempK = 285;
+    this.peakHeatFluxKWm2 = 0;
+    this.peakSkinTempK = 285;
+    this.peakDragG = 0;
+    this.recentPartLossMessages = [];
+    this.clearDebris();
+
+    if (this.hadDetachedParts) {
+      this.hadDetachedParts = false;
+      this.rebuildVesselMesh();
+    }
+
+    if (this.baseAnalysis) {
+      this.propMax = { ...this.baseAnalysis.propellantMassKg };
+      this.propCurrent = { ...this.propMax };
+      this.batteryMaxKWh = Math.max(40, this.baseAnalysis.batteryKWh);
+      this.batteryKWh = this.batteryMaxKWh;
+    }
+
+    const lowDrop = targetAltM <= 15_000;
+    this.velocityMode = 'surface';
+    this.landingGearDeployed = lowDrop;
+    this.gearDeployFrac = lowDrop ? 1.0 : 0.0;
+
+    if (this.vessel) {
+      for (const p of this.vessel.flightParts) {
+        p.detached = false;
+        p.tempK = 285;
+        p.heatFluxKWm2 = 0;
+        p.anchorGroup.visible = true;
+        p.unitGroup.visible = true;
+        this.setPartReentryVisible(p, false);
+        if (p.solarRig) {
+          applySolarPanelDeployPose(p.solarRig, this.solarDeployFrac);
+        }
+        if (p.radiatorRig) {
+          applyRadiatorDeployPose(p.radiatorRig, this.radiatorDeployFrac);
+        }
+        if (p.landingLegRig) {
+          p.landingLegRig.compressionM = 0;
+          applyLandingLegPose(p.landingLegRig, this.gearDeployFrac);
+        }
+        if (p.parachuteRig) {
+          p.parachuteRig.deployState = 'stowed';
+          p.parachuteRig.deployFrac = 0;
+          p.parachuteRig.canopyPivot.visible = false;
+        }
+      }
+    }
+
+    const dir = latLonToWorldDir(clampedLat, clampedLon, rotY);
+    const hasTerrain = bodyHasSolidTerrain(safeBody);
+    const terrainElevM = hasTerrain
+      ? sampleTerrainAtWorldPos(safeBody, vScale(dir, b.radiusM), rotY).elevationM
+      : 0;
+
+    const shipHalfH = Math.max(4, (this.baseAnalysis?.totalHeightM ?? 16) * 0.48);
+    const hasIntactLegs =
+      this.vessel?.flightParts.some((p) => !p.detached && Boolean(p.landingLegRig)) ??
+      this.baseAnalysis?.hasLandingLegs ??
+      false;
+    const legDrop = hasIntactLegs && this.gearDeployFrac > 0.4 ? 2.4 * this.gearDeployFrac : 0;
+
+    // Place bottom of hull/landing pads cleanly at targetAltM above exact DEM surface
+    const clearanceAboveGroundM = Math.max(1.5, targetAltM);
+    const exactR = b.radiusM + terrainElevM + shipHalfH + legDrop + clearanceAboveGroundM;
+    this.pos = vScale(dir, exactR);
+
+    // Match planetary sidereal rotation so craft drops straight down over exact (lat, lon)
+    const omega = b.rotationRadS;
+    this.vel = { x: omega * this.pos.z, y: 0, z: -omega * this.pos.x };
+    this.lastRadarAltM = targetAltM;
+
+    this.sasEnabled = this.hasIntactCrew();
+    this.sasMode = 'radialOut';
+    const upDir = vec3DToThree(dir).normalize();
+    this.shipQuat.setFromUnitVectors(new THREE.Vector3(0, 1, 0), upDir);
+    this.sasHoldQuat.copy(this.shipQuat);
+    this.angularVel.set(0, 0, 0);
+
+    if (this.vessel) {
+      this.vessel.root.visible = !this.mapView;
+      this.vessel.root.quaternion.copy(this.shipQuat);
+    }
+    this.rebuildMapReferenceOrbits();
+    this.updateFreeFrameQuat(true);
+    if (this.mapView) {
+      this.resetCameraForMode(false);
+    } else {
+      const eff = this.computeEffectiveCameraMode();
+      this.lastEffectiveCamMode = eff;
+      this.camFrameQuat.copy(this.getFrameQuatFor(eff));
+      this.camRollOffsetQuat.identity();
+    }
+
+    return { actualAltAglM: targetAltM, terrainElevM };
   }
 
   private getDefaultMapCamPos(bodyId: BodyId): THREE.Vector3 {
@@ -2079,7 +2583,10 @@ export class FlightSceneController {
       invParentQ.copy(parentWorldQ).invert();
 
       let desiredRx: number;
-      if (this.solarFeatherMode) {
+      if (!this.solarPanelsDeployed && this.solarDeployFrac < 0.85) {
+        // Align wing flat with armored stowage canister while retracted/retracting
+        desiredRx = 0;
+      } else if (this.solarFeatherMode) {
         // Feather flat +Y panel face normal perpendicular to oncoming airstream (edge-on!)
         targetDirLocal.copy(windDirWorld).applyQuaternion(invParentQ);
         desiredRx = Math.atan2(-targetDirLocal.y, targetDirLocal.z);
@@ -2209,7 +2716,7 @@ export class FlightSceneController {
           p.tempK += (275 - p.tempK) * coolAlpha;
           p.heatFluxKWm2 = 0;
           p.lastDragN = 0;
-          if (p.reentryGroup) p.reentryGroup.visible = false;
+          this.setPartReentryVisible(p, false);
         }
       }
       return {
@@ -2286,23 +2793,42 @@ export class FlightSceneController {
 
     for (const p of this.vessel.flightParts) {
       if (p.detached) {
-        if (p.reentryGroup) p.reentryGroup.visible = false;
+        this.setPartReentryVisible(p, false);
         continue;
       }
 
+      // Live deploy state for retractable solar wings, thermal radiators & articulated landing legs!
+      const isRetractableSolar = Boolean(p.solarRig);
+      const isRetractableRad = Boolean(p.radiatorRig);
+      const isLandingLeg = Boolean(p.landingLegRig);
+      const panelDeployFrac = isRetractableSolar
+        ? this.solarDeployFrac
+        : isRetractableRad
+        ? this.radiatorDeployFrac
+        : 1.0;
+      const legOpenFrac = isLandingLeg ? this.gearDeployFrac : 0;
+
       // 1. Wake occlusion behind active Aerobrake Heat Shield
+      //    - Open landing legs splay far outside the heat shield wake into the hypersonic shock layer!
+      //    - Closed landing legs and retracted solar/radiator canisters tuck tightly inside the fuselage wake!
       let exposure = 1.0;
+      const effRadialSpan = isLandingLeg
+        ? p.radiusM * (0.28 + 0.95 * legOpenFrac) + 3.1 * legOpenFrac
+        : isRetractableSolar || isRetractableRad
+        ? 0.45 + (p.radiusM * 0.35) * panelDeployFrac
+        : p.radiusM * 0.35;
+
       if (activeShield && p !== activeShield) {
         const rel = p.localCenter.clone().sub(activeShield.localCenter);
         const alongWind = rel.dot(windLocal);
         if (alongWind < -0.4) {
           const perp = rel.clone().addScaledVector(windLocal, -alongWind).length();
           const wakeR = activeShield.radiusM * (1.0 + Math.min(0.28, -alongWind * 0.01));
-          if (perp + p.radiusM * 0.35 <= wakeR) {
-            exposure = 0.08;
+          if (perp + effRadialSpan <= wakeR) {
+            exposure = isLandingLeg ? 0.05 + 0.08 * legOpenFrac : 0.08;
           } else {
-            const overshoot = (perp + p.radiusM * 0.35 - wakeR) / Math.max(1.0, p.radiusM);
-            exposure = Math.min(1.0, 0.14 + overshoot * 0.86);
+            const overshoot = (perp + effRadialSpan - wakeR) / Math.max(1.0, p.radiusM);
+            exposure = Math.min(1.0, (isLandingLeg ? 0.1 + 0.25 * legOpenFrac : 0.14) + overshoot * 0.86);
           }
         }
       } else if (!activeShield && p.placement === 'stack') {
@@ -2310,6 +2836,9 @@ export class FlightSceneController {
         if (alongShip < -2.0 && Math.abs(windLocal.y) > 0.85) {
           exposure = 0.62;
         }
+      } else if (!activeShield && isLandingLeg) {
+        // Closed landing legs sit tucked flush in sleek fuselage fairing; open legs stick out into full flow!
+        exposure = 0.32 + 0.88 * legOpenFrac;
       }
 
       // 2. Part-specific orientation relative to airstream (using live world rotation!)
@@ -2343,15 +2872,34 @@ export class FlightSceneController {
         const cosAlpha = Math.sqrt(Math.max(0, 1 - sinAlpha * sinAlpha));
         panelSinAlpha = sinAlpha;
 
-        areaEff = p.frontalAreaM2 * cosAlpha + p.wingPlanformM2 * sinAlpha;
-        cdEff = 0.28 * cosAlpha + 1.52 * sinAlpha;
+        const livePlanform = p.wingPlanformM2 * panelDeployFrac;
+        const liveFrontal =
+          isRetractableSolar || isRetractableRad
+            ? 0.95 + (p.frontalAreaM2 - 0.95) * panelDeployFrac
+            : p.frontalAreaM2;
 
-        // Aerodynamic lift perpendicular to wind proportional to sin(2*alpha) * wing lift coefficient!
+        areaEff = liveFrontal * cosAlpha + livePlanform * sinAlpha;
+        cdEff = (0.28 + 0.48 * (1 - panelDeployFrac)) * cosAlpha + (1.52 * panelDeployFrac + 0.72 * (1 - panelDeployFrac)) * sinAlpha;
+
+        // Aerodynamic lift perpendicular to wind proportional to sin(2*alpha) * live deployed planform!
         const liftCoeff = p.aeroLiftCoeff * sinAlpha * cosAlpha * (dotN >= 0 ? -1 : 1);
         liftDir.copy(panelNormalLocal).addScaledVector(windLocal, -dotN);
+        if (liftDir.lengthSq() > 1e-6 && livePlanform > 0.2) {
+          liftDir.normalize();
+          liftForceN = qPa * livePlanform * liftCoeff * exposure;
+        }
+      } else if (isLandingLeg) {
+        // Closed landing legs form a streamlined fairing; open legs present splayed struts & broad footpads!
+        const legAreaMult = 0.26 + 1.48 * legOpenFrac;
+        areaEff = (p.frontalAreaM2 * cosA + p.sideAreaM2 * sinA) * legAreaMult;
+        cdEff = (0.62 + 0.68 * legOpenFrac) * cosA + (0.85 + 0.55 * legOpenFrac) * sinA;
+
+        const dotAxis = partAxisLocal.dot(windLocal);
+        liftDir.copy(partAxisLocal).addScaledVector(windLocal, -dotAxis);
         if (liftDir.lengthSq() > 1e-6) {
           liftDir.normalize();
-          liftForceN = qPa * p.wingPlanformM2 * liftCoeff * exposure;
+          const liftSign = dotAxis >= 0 ? -1 : 1;
+          liftForceN = qPa * p.sideAreaM2 * (0.1 + 0.34 * legOpenFrac) * sinA * cosA * liftSign * exposure;
         }
       } else {
         areaEff = p.frontalAreaM2 * cosA + p.sideAreaM2 * sinA;
@@ -2403,19 +2951,26 @@ export class FlightSceneController {
       const partTorque = new THREE.Vector3().crossVectors(arm, partForceLocal);
       totalTorqueLocal.add(partTorque);
 
-      // 4. Per-Part Sutton-Graves Heating (explicitly modulated by solar/wing panel angle into airstream!)
+      // 4. Per-Part Sutton-Graves Heating (depends on solar/radiator deploy state & open/closed landing legs!)
       const partRn = p.isAerobrakeShield
         ? Math.max(4.5, p.radiusM * 1.15)
+        : isLandingLeg
+        ? Math.max(0.32, p.radiusM * (1.28 - 0.88 * legOpenFrac))
+        : isRetractableSolar || isRetractableRad
+        ? Math.max(0.55, p.radiusM * (0.38 * panelDeployFrac + 0.95 * (1 - panelDeployFrac)))
         : Math.max(0.55, p.radiusM * (p.isWingPanel ? 0.38 : 0.72));
       const qConvPartWm2 =
         atmo.suttonGravesK *
         Math.sqrt(atmo.densityKgM3 / partRn) *
         Math.pow(vAirMag, 3);
 
-      // For articulated solar panels / flat wings: edge-on (panelSinAlpha ~ 0) dramatically slashes
-      // both stagnation heating AND plasma envelope, while broadside face-on (panelSinAlpha ~ 1) spikes both!
+      const wingOpenFactor = 0.22 + 1.55 * Math.pow(panelSinAlpha, 0.75);
       const angleHeatFactor = p.isWingPanel
-        ? 0.22 + 1.55 * Math.pow(panelSinAlpha, 0.75)
+        ? isRetractableSolar || isRetractableRad
+          ? 0.48 * (1 - panelDeployFrac) + wingOpenFactor * panelDeployFrac
+          : wingOpenFactor
+        : isLandingLeg
+        ? 0.28 + 1.24 * legOpenFrac + (0.14 + 0.36 * legOpenFrac) * sinA
         : 0.85 + 0.3 * sinA;
 
       const partHeatFluxWm2 = (qConvPartWm2 + qRadWm2) * exposure * angleHeatFactor;
@@ -2429,28 +2984,46 @@ export class FlightSceneController {
               0.25
             )
           : 275;
-      const tau = p.isWingPanel ? 4.8 : 7.5;
+      const tau = p.isWingPanel && panelDeployFrac > 0.2 ? 4.8 : isLandingLeg ? 5.2 + 3.2 * (1 - legOpenFrac) : 7.5;
       p.tempK += (eqPartTempK - p.tempK) * (1 - Math.exp(-dtSim / tau));
+
+      // Armored stowage canisters raise thermal & structural limits when solar panels/radiators are retracted,
+      // while closed landing legs resist reentry far better than exposed splayed struts!
+      const effMaxTempK = isRetractableSolar
+        ? p.maxTempK + (1780 - p.maxTempK) * Math.pow(1 - panelDeployFrac, 1.5)
+        : isRetractableRad
+        ? p.maxTempK + (1950 - p.maxTempK) * Math.pow(1 - panelDeployFrac, 1.5)
+        : isLandingLeg
+        ? p.maxTempK + 360 * (1 - legOpenFrac)
+        : p.maxTempK;
 
       if (partHeatFluxKWm2 > peakHeatFluxKWm2) peakHeatFluxKWm2 = partHeatFluxKWm2;
       if (p.tempK > hottestTempK) {
         hottestTempK = p.tempK;
         hottestPartName = p.name;
-        hottestPartLimitK = p.maxTempK;
+        hottestPartLimitK = effMaxTempK;
       }
 
       const blockFrac = p.isAerobrakeShield ? 0.88 : 0.32;
       totalHeatSoakKW += partHeatFluxKWm2 * Math.max(2, areaEff * 0.35) * (1 - blockFrac) * 0.1;
 
-      // 5. Drive KSP-Style Procedural Per-Part GLSL Reentry Plasma Shader!
-      if (p.reentryGroup && p.reentryUniforms) {
-        const panelVisualScale = p.isWingPanel ? 0.25 + 0.95 * panelSinAlpha : 1.0;
+      // 5. Drive Hierarchy-Attached Procedural KSP-Style Per-Part GLSL Reentry Plasma Shader!
+      //    On landing legs, plasma meshes track the live open/closed strut & footpad geometry AND scale
+      //    dramatically between tucked closed fairing and splayed open hypersonic shock exposure!
+      if (p.reentryMeshes.length > 0 && p.reentryUniforms) {
+        const panelVisualScale = p.isWingPanel
+          ? isRetractableSolar || isRetractableRad
+            ? 0.32 * (1 - panelDeployFrac) + (0.25 + 0.95 * panelSinAlpha) * panelDeployFrac
+            : 0.25 + 0.95 * panelSinAlpha
+          : isLandingLeg
+          ? 0.2 + 1.15 * legOpenFrac
+          : 1.0;
         const partIntensity = Math.min(
           1.0,
           Math.pow(Math.max(0, (partHeatFluxKWm2 - 2.0) / 210), 0.56) * panelVisualScale
         );
         const visible = !this.mapView && !this.destroyed && partIntensity > 0.015;
-        p.reentryGroup.visible = visible;
+        this.setPartReentryVisible(p, visible);
         if (visible) {
           p.reentryUniforms.uWindDirWorld.value.copy(windWorldVec);
           p.reentryUniforms.uIntensity.value = partIntensity;
@@ -2459,9 +3032,12 @@ export class FlightSceneController {
             20,
             Math.max(2.4, (p.radiusM * 1.4 + p.heightM * 0.35) * (0.75 + 1.4 * speedNorm))
           );
-          // Edge-on solar panels produce sleek tight wakes; face-on solar panels erupt into broad sweeping trails!
           p.reentryUniforms.uTrailLength.value = p.isWingPanel
-            ? baseTrail * (0.3 + 1.05 * panelSinAlpha)
+            ? isRetractableSolar || isRetractableRad
+              ? baseTrail * (0.24 * (1 - panelDeployFrac) + (0.3 + 1.05 * panelSinAlpha) * panelDeployFrac)
+              : baseTrail * (0.3 + 1.05 * panelSinAlpha)
+            : isLandingLeg
+            ? baseTrail * (0.32 + 1.2 * legOpenFrac)
             : baseTrail;
           p.reentryUniforms.uTime.value = timeSec;
           p.reentryUniforms.uShockColor.value.setHex(atmo.plasmaColorHex);
@@ -2470,10 +3046,23 @@ export class FlightSceneController {
       }
 
       // 6. Individual Part Failure Check (Every part fails individually; ship survives until last crew module!)
-      const overTemp = p.tempK >= p.maxTempK;
-      const effectiveQ = qPa * exposure * (p.isWingPanel ? 0.2 + 0.95 * panelSinAlpha : 1.0);
+      const overTemp = p.tempK >= effMaxTempK;
+      const effectiveQ =
+        qPa *
+        exposure *
+        (p.isWingPanel
+          ? isRetractableSolar || isRetractableRad
+            ? 0.28 * (1 - panelDeployFrac) + (0.2 + 0.95 * panelSinAlpha) * panelDeployFrac
+            : 0.2 + 0.95 * panelSinAlpha
+          : isLandingLeg
+          ? 0.32 + 1.05 * legOpenFrac
+          : 1.0);
       const isTpsWing = Boolean(PART_MAP[p.defId]?.aeroWing);
-      const qLimit = p.isFragileRadial
+      const qLimit = isRetractableSolar
+        ? p.maxQPa + (145_000 - p.maxQPa) * Math.pow(1 - panelDeployFrac, 1.5)
+        : isRetractableRad
+        ? p.maxQPa + (155_000 - p.maxQPa) * Math.pow(1 - panelDeployFrac, 1.5)
+        : p.isFragileRadial
         ? p.maxQPa
         : isTpsWing
         ? p.maxQPa
@@ -2486,7 +3075,7 @@ export class FlightSceneController {
           part: p,
           cause: overTemp ? 'thermal' : 'structural',
           reason: overTemp
-            ? `exceeded ${Math.round(p.maxTempK)} K thermal limit`
+            ? `exceeded ${Math.round(effMaxTempK)} K thermal limit`
             : `sheared under ${(effectiveQ / 1000).toFixed(1)} kPa dynamic pressure`,
         });
       }
@@ -2732,6 +3321,36 @@ export class FlightSceneController {
     }
   }
 
+  private updateDeployablePanelsPose(dtReal: number): void {
+    if (!this.vessel || this.destroyed) return;
+    const rate = 0.62; // ~1.6s smooth motorized retraction/deployment
+
+    const solarTarget = this.solarPanelsDeployed ? 1 : 0;
+    if (this.solarDeployFrac < solarTarget) {
+      this.solarDeployFrac = Math.min(solarTarget, this.solarDeployFrac + dtReal * rate);
+    } else if (this.solarDeployFrac > solarTarget) {
+      this.solarDeployFrac = Math.max(solarTarget, this.solarDeployFrac - dtReal * rate);
+    }
+
+    const radTarget = this.radiatorsDeployed ? 1 : 0;
+    if (this.radiatorDeployFrac < radTarget) {
+      this.radiatorDeployFrac = Math.min(radTarget, this.radiatorDeployFrac + dtReal * rate);
+    } else if (this.radiatorDeployFrac > radTarget) {
+      this.radiatorDeployFrac = Math.max(radTarget, this.radiatorDeployFrac - dtReal * rate);
+    }
+
+    for (const p of this.vessel.flightParts) {
+      // Detached panels stay strictly frozen at their detachment state!
+      if (p.detached) continue;
+      if (p.solarRig) {
+        applySolarPanelDeployPose(p.solarRig, this.solarDeployFrac);
+      }
+      if (p.radiatorRig) {
+        applyRadiatorDeployPose(p.radiatorRig, this.radiatorDeployFrac);
+      }
+    }
+  }
+
   /**
    * Multi-point rigid-body terrain collision, hydraulic landing leg suspension,
    * Coulomb surface friction, and slope tipping/righting torque solver!
@@ -2792,8 +3411,8 @@ export class FlightSceneController {
       return;
     }
 
-    // Fast-path when comfortably above all mountain peaks (> 8.5 km above nominal sphere)
-    if (sphereAltM > 8_500 || !this.vessel || !this.baseAnalysis) {
+    // Fast-path when comfortably above all real planetary peaks (Olympus Mons reaches +21.2 km!)
+    if (sphereAltM > 25_000 || !this.vessel || !this.baseAnalysis) {
       return;
     }
 
@@ -3336,7 +3955,7 @@ export class FlightSceneController {
       // 4. Planetary Terrain Collision, Bounce, Friction & Co-Rotating Rest!
       const rNowMag = vLen(db.worldPos);
       const altNowM = rNowMag - activeBody.radiusM;
-      if (solid && altNowM < 8_500) {
+      if (solid && altNowM < 25_000) {
         const t = sampleTerrainAtWorldPos(this.bodyId, db.worldPos, planetRotY);
         const pen = activeBody.radiusM + t.elevationM + db.radiusM * 0.55 - rNowMag;
         if (pen > 0) {
@@ -3405,36 +4024,109 @@ export class FlightSceneController {
   }
 
   private updateDebrisFX(dtReal: number): void {
-    this.blastAgeSec += dtReal;
-    if (this.blastFlash) {
-      const s = 1 + this.blastAgeSec * 8.5;
-      this.blastFlash.scale.setScalar(s);
-      const mat = this.blastFlash.material as THREE.MeshBasicMaterial;
-      mat.opacity = Math.max(0, 0.95 - this.blastAgeSec * 0.36);
-      if (mat.opacity <= 0.005) this.blastFlash.visible = false;
-    }
-    if (this.blastShockRing) {
-      const s = 1 + this.blastAgeSec * 15;
-      this.blastShockRing.scale.setScalar(s);
-      this.blastShockRing.lookAt(this.shipCamera.position);
-      const mat = this.blastShockRing.material as THREE.MeshBasicMaterial;
-      mat.opacity = Math.max(0, 0.9 - this.blastAgeSec * 0.28);
-      if (mat.opacity <= 0.005) this.blastShockRing.visible = false;
+    const tmpCol = new THREE.Color();
+    // Compute local ground plane normal & height offset when near a planet so crashed wreckage bounces & rests ON TOP of terrain!
+    const activeBody = CELESTIAL_BODIES[this.bodyId];
+    const rMag = Math.max(1, vLen(this.pos));
+    const altM = rMag - activeBody.radiusM;
+    const nearSurface = this.destroyed && bodyHasSolidTerrain(this.bodyId) && altM < 45_000;
+    const gMag = nearSurface ? activeBody.mu / (rMag * rMag) : 0;
+    const upX = nearSurface ? this.pos.x / rMag : 0;
+    const upY = nearSurface ? this.pos.y / rMag : 1;
+    const upZ = nearSurface ? this.pos.z / rMag : 0;
+    const gDownX = -upX * gMag;
+    const gDownY = -upY * gMag;
+    const gDownZ = -upZ * gMag;
+    let groundPlaneHeightM = -1e9;
+    if (nearSurface) {
+      const planetRotY = this.bodyMeshes[this.bodyId].rotation.y;
+      const surf = sampleTerrainAtWorldPos(this.bodyId, this.pos, planetRotY);
+      groundPlaneHeightM = surf.elevationM - altM + 0.35;
     }
 
-    for (let i = this.localFlashes.length - 1; i >= 0; i--) {
-      const f = this.localFlashes[i];
-      f.ageSec += dtReal;
-      if (f.ageSec >= f.maxAgeSec) {
-        this.debrisGroup.remove(f.mesh);
-        this.localFlashes.splice(i, 1);
+    // 1. Update multi-lobe volumetric fireballs, shockwaves, blast point lights & ballistic spark clouds
+    for (let i = this.explosions.length - 1; i >= 0; i--) {
+      const ex = this.explosions[i];
+      ex.ageSec += dtReal;
+      if (ex.ageSec >= ex.maxAgeSec) {
+        this.debrisGroup.remove(ex.group);
+        this.explosions.splice(i, 1);
         continue;
       }
-      const p = f.ageSec / f.maxAgeSec;
-      f.mesh.scale.setScalar(1 + p * 3.8);
-      (f.mesh.material as THREE.MeshBasicMaterial).opacity = Math.max(0, 0.92 * (1 - p));
+
+      // Peak flash core (blinding white-orange burst over first 0.28 s)
+      const flashP = Math.min(1, ex.ageSec / 0.28);
+      if (flashP < 1) {
+        ex.coreFlash.visible = true;
+        ex.coreFlash.scale.setScalar(ex.coreBaseRadius * (0.7 + flashP * 2.6));
+        (ex.coreFlash.material as THREE.MeshBasicMaterial).opacity = Math.pow(1 - flashP, 1.8);
+      } else {
+        ex.coreFlash.visible = false;
+      }
+
+      // Dynamic blast PointLight decay with brief turbulent flicker
+      const lightP = Math.min(1, ex.ageSec / 1.25);
+      const flick = 0.88 + 0.16 * Math.sin(ex.ageSec * 47) + 0.08 * Math.cos(ex.ageSec * 83);
+      ex.light.intensity = ex.peakLightIntensity * Math.pow(1 - lightP, 2.2) * flick;
+
+      // Volumetric billowing fireball lobes
+      for (const lobe of ex.lobes) {
+        const tLocal = ex.ageSec - lobe.delaySec;
+        if (tLocal < 0 || tLocal > lobe.durationSec) {
+          lobe.mesh.visible = false;
+          continue;
+        }
+        lobe.mesh.visible = true;
+        const p = tLocal / lobe.durationSec;
+        // Fast blast front expansion decelerating into turbulent billowing smoke cloud (p^0.38)
+        const expand = 0.35 + Math.pow(p, 0.38) * lobe.maxScale;
+        lobe.mesh.scale.setScalar(lobe.baseRadius * expand);
+        lobe.mesh.position.copy(lobe.offsetDir).multiplyScalar(lobe.driftSpeed * Math.pow(tLocal, 0.72));
+        lobe.uniforms.uProgress.value = p;
+        lobe.uniforms.uTime.value = tLocal;
+      }
+
+      // Shader shockwave rings
+      for (const sr of ex.shockRings) {
+        const p = ex.ageSec / sr.durationSec;
+        if (p >= 1) {
+          sr.mesh.visible = false;
+          continue;
+        }
+        sr.mesh.visible = true;
+        sr.mesh.scale.setScalar(0.8 + Math.pow(p, 0.55) * sr.maxScale);
+        if (sr.billboard) {
+          sr.mesh.lookAt(this.shipCamera.position);
+        }
+        sr.uniforms.uProgress.value = p;
+      }
+
+      // Ballistic incandescent spark/ember cloud with cooling blackbody color!
+      const sp = ex.sparks;
+      sp.ageSec += dtReal;
+      const spFade = Math.max(0, 1 - sp.ageSec / sp.maxAgeSec);
+      const drag = Math.exp(-0.55 * dtReal);
+      for (let k = 0; k < sp.count; k++) {
+        const idx = k * 3;
+        sp.velocities[idx] = (sp.velocities[idx] + gDownX * dtReal * 0.45) * drag;
+        sp.velocities[idx + 1] = (sp.velocities[idx + 1] + gDownY * dtReal * 0.45) * drag;
+        sp.velocities[idx + 2] = (sp.velocities[idx + 2] + gDownZ * dtReal * 0.45) * drag;
+        sp.positions[idx] += sp.velocities[idx] * dtReal;
+        sp.positions[idx + 1] += sp.velocities[idx + 1] * dtReal;
+        sp.positions[idx + 2] += sp.velocities[idx + 2] * dtReal;
+
+        sp.tempsK[k] = Math.max(450, sp.tempsK[k] - dtReal * 950);
+        kelvinToEmissiveColor(sp.tempsK[k], tmpCol);
+        sp.colors[idx] = Math.min(1, tmpCol.r * 1.15);
+        sp.colors[idx + 1] = Math.min(1, tmpCol.g * 1.1);
+        sp.colors[idx + 2] = Math.min(1, tmpCol.b * 1.05);
+      }
+      (sp.points.geometry.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
+      (sp.points.geometry.getAttribute('color') as THREE.BufferAttribute).needsUpdate = true;
+      (sp.points.material as THREE.PointsMaterial).opacity = Math.pow(spFade, 1.35);
     }
 
+      // 2. Update tumbling realistic multi-material structural wreckage shards (with cooling glow, drag & ground bounce!)
     for (let i = this.debrisPieces.length - 1; i >= 0; i--) {
       const d = this.debrisPieces[i];
       d.lifeSec += dtReal;
@@ -3443,14 +4135,44 @@ export class FlightSceneController {
         this.debrisPieces.splice(i, 1);
         continue;
       }
+      if (nearSurface) {
+        d.vel.x += gDownX * dtReal;
+        d.vel.y += gDownY * dtReal;
+        d.vel.z += gDownZ * dtReal;
+      }
       d.mesh.position.addScaledVector(d.vel, dtReal);
-      d.vel.multiplyScalar(Math.exp(-0.22 * dtReal));
+      d.vel.multiplyScalar(Math.exp(-d.dragCoeff * dtReal));
       d.mesh.rotation.x += d.rotVel.x * dtReal;
       d.mesh.rotation.y += d.rotVel.y * dtReal;
       d.mesh.rotation.z += d.rotVel.z * dtReal;
-      const mat = d.mesh.material as THREE.MeshStandardMaterial;
-      if (mat.emissiveIntensity > 0) {
-        mat.emissiveIntensity = Math.max(0.15, mat.emissiveIntensity - dtReal * 0.14);
+
+      // Keep surface-impact wreckage bouncing, skidding, and settling visibly ON TOP of the terrain!
+      if (nearSurface) {
+        const hRel =
+          d.mesh.position.x * upX + d.mesh.position.y * upY + d.mesh.position.z * upZ;
+        if (hRel < groundPlaneHeightM) {
+          const push = groundPlaneHeightM - hRel;
+          d.mesh.position.x += upX * push;
+          d.mesh.position.y += upY * push;
+          d.mesh.position.z += upZ * push;
+          const vUp = d.vel.x * upX + d.vel.y * upY + d.vel.z * upZ;
+          if (vUp < 0) {
+            const bounce = vUp < -1.8 ? 0.34 : 0;
+            d.vel.x -= upX * vUp * (1 + bounce);
+            d.vel.y -= upY * vUp * (1 + bounce);
+            d.vel.z -= upZ * vUp * (1 + bounce);
+            // Tangential skidding friction & spin damping on terrain contact
+            d.vel.multiplyScalar(Math.abs(vUp) < 1.8 ? 0.72 : 0.84);
+            d.rotVel.multiplyScalar(Math.abs(vUp) < 1.8 ? 0.55 : 0.78);
+          }
+        }
+      }
+
+      if (d.tempK > 520) {
+        d.tempK = Math.max(320, d.tempK - d.coolRateK * dtReal);
+        const mat = d.mesh.material as THREE.MeshStandardMaterial;
+        kelvinToEmissiveColor(d.tempK, mat.emissive);
+        mat.emissiveIntensity = d.tempK > 540 ? Math.min(1.9, ((d.tempK - 520) / 850) * 1.65) : 0;
       }
     }
   }
@@ -3475,7 +4197,7 @@ export class FlightSceneController {
       return this.lastTelemetry;
     }
 
-    if (this.debrisPieces.length > 0 || this.localFlashes.length > 0) {
+    if (this.debrisPieces.length > 0 || this.explosions.length > 0) {
       this.updateDebrisFX(dtReal);
     }
 
@@ -3567,6 +4289,7 @@ export class FlightSceneController {
     const vAirPre = vSub(this.vel, { x: omega * this.pos.z, y: 0, z: -omega * this.pos.x });
     const windDirThreePre = vec3DToThree(vNorm(vAirPre)).normalize();
     this.updateLandingGearPose(dtReal);
+    this.updateDeployablePanelsPose(dtReal);
     this.updateSolarPanelArticulation(sunDirThree, windDirThreePre, dtReal);
     this.updateParachutes(windDirThreePre, dtReal, totalTimeSec);
 
@@ -3600,14 +4323,16 @@ export class FlightSceneController {
         if (!pwr) continue;
         if (pwr.kind === 'solar') {
           hasSolarPanels = true;
-          if (shadow.sunlightFactor > 0.001) {
+          const deployAreaFactor = Math.pow(this.solarDeployFrac, 1.2);
+          if (shadow.sunlightFactor > 0.001 && deployAreaFactor > 0.01) {
             let incidence = 1.0;
             if (p.solarPivot) {
               p.solarPivot.getWorldQuaternion(qW);
               const nW = p.panelFaceNormalLocal.clone().applyQuaternion(qW).normalize();
               incidence = Math.abs(nW.dot(sunDirThree));
             }
-            solarGenKW += pwr.outputKW * solarFluxFactor * incidence * shadow.sunlightFactor;
+            solarGenKW +=
+              pwr.outputKW * solarFluxFactor * incidence * shadow.sunlightFactor * deployAreaFactor;
           }
         } else if (pwr.kind === 'reactor' && this.reactorOnline) {
           reactorGenKW += pwr.outputKW;
@@ -3801,21 +4526,25 @@ export class FlightSceneController {
       this.checkSoiTransitions();
     }
 
-    // 9. Core Thermal Loop & Radiators
+    // 9. Core Thermal Loop & Radiators (retracted radiators reject only minimal canister radiation!)
     let intactRadFrac = 1.0;
+    let hasRadiators = false;
     if (this.vessel) {
       const radParts = this.vessel.flightParts.filter((p) => Boolean(PART_MAP[p.defId]?.radiator));
       if (radParts.length > 0) {
-        intactRadFrac = radParts.filter((p) => !p.detached).length / radParts.length;
+        const intactRads = radParts.filter((p) => !p.detached).length;
+        hasRadiators = intactRads > 0;
+        intactRadFrac = intactRads / radParts.length;
       }
     }
+    const radDeployEffective = 0.04 + 0.96 * this.radiatorDeployFrac;
     const reactorHeatKW = liveReactorHeatKW;
     const heatInKW =
       this.baseAnalysis.baseHeatKW + reactorHeatKW + engineHeatKW + perPartAero.aeroHeatSoakKW;
 
     const radAreaEmissive = Math.max(
       14,
-      this.baseAnalysis.totalRadiatorAreaM2 * 0.9 * intactRadFrac +
+      this.baseAnalysis.totalRadiatorAreaM2 * 0.9 * intactRadFrac * radDeployEffective +
         this.baseAnalysis.totalHeightM * 2.5
     );
     const thermalCapKJK = Math.max(3500, this.baseAnalysis.dryMassKg * 0.42);
@@ -4148,8 +4877,13 @@ export class FlightSceneController {
       batteryMaxKWh: this.batteryMaxKWh,
       electricThrottleFactor,
       hasSolarPanels,
+      solarPanelsDeployed: this.solarPanelsDeployed,
+      solarDeployFrac: this.solarDeployFrac,
       solarFeatherMode: this.solarFeatherMode,
       solarWindAngleDeg: perPartAero.solarWindAngleDeg,
+      hasRadiators,
+      radiatorsDeployed: this.radiatorsDeployed,
+      radiatorDeployFrac: this.radiatorDeployFrac,
       coreTempK: this.coreTempK,
       heatInKW,
       heatOutKW,
@@ -4256,6 +4990,7 @@ export class FlightSceneController {
     comLocal: THREE.Vector3;
     inertia: THREE.Vector3;
     rwMaxNm: THREE.Vector3;
+    gimbalMaxNm: THREE.Vector3;
     rcsPosNm: THREE.Vector3;
     rcsNegNm: THREE.Vector3;
     nozzles: {
@@ -4264,10 +4999,20 @@ export class FlightSceneController {
       plumeGroup: THREE.Group;
       plumeUniforms: { uIntensity: { value: number }; uTime: { value: number } };
     }[];
+    gimbals: {
+      rig: EngineGimbalRig;
+      enabled: boolean;
+      firingThrustN: number;
+      tauPitchMax: THREE.Vector3;
+      tauYawMax: THREE.Vector3;
+      dryPitchSign: number;
+      dryYawSign: number;
+    }[];
   } {
     const comLocal = new THREE.Vector3();
     const inertia = new THREE.Vector3();
     const rwMaxNm = new THREE.Vector3();
+    const gimbalMaxNm = new THREE.Vector3();
     const rcsPosNm = new THREE.Vector3();
     const rcsNegNm = new THREE.Vector3();
     const nozzles: {
@@ -4275,6 +5020,15 @@ export class FlightSceneController {
       forceN: number;
       plumeGroup: THREE.Group;
       plumeUniforms: { uIntensity: { value: number }; uTime: { value: number } };
+    }[] = [];
+    const gimbals: {
+      rig: EngineGimbalRig;
+      enabled: boolean;
+      firingThrustN: number;
+      tauPitchMax: THREE.Vector3;
+      tauYawMax: THREE.Vector3;
+      dryPitchSign: number;
+      dryYawSign: number;
     }[] = [];
 
     if (!this.vessel) {
@@ -4284,9 +5038,11 @@ export class FlightSceneController {
         comLocal,
         inertia: new THREE.Vector3(moi, moi * 0.25, moi),
         rwMaxNm,
+        gimbalMaxNm,
         rcsPosNm,
         rcsNegNm,
         nozzles,
+        gimbals,
       };
     }
 
@@ -4297,6 +5053,9 @@ export class FlightSceneController {
       argon: this.propMax.argon > 0 ? this.propCurrent.argon / this.propMax.argon : 0,
       xenon: this.propMax.xenon > 0 ? this.propCurrent.xenon / this.propMax.xenon : 0,
     };
+
+    const altNowM = Math.max(0, vLen(this.pos) - CELESTIAL_BODIES[this.bodyId].radiusM);
+    const atmoPressFrac = Math.min(1, sampleAtmosphere(this.bodyId, altNowM).pressurePa / 101325);
 
     // 2. Live 3D Center of Mass & intact Reaction Wheel torque (from Aegis Bridges)
     let totalMass = 0;
@@ -4309,6 +5068,11 @@ export class FlightSceneController {
             nz.plumeGroup.visible = false;
             nz.plumeUniforms.uIntensity.value = 0;
           }
+        }
+        if (p.engineGimbalRig) {
+          p.engineGimbalRig.pivot.rotation.set(0, 0, 0);
+          p.engineGimbalRig.currentPitchRad = 0;
+          p.engineGimbalRig.currentYawRad = 0;
         }
         continue;
       }
@@ -4330,13 +5094,15 @@ export class FlightSceneController {
       comLocal.divideScalar(totalMass);
     }
 
-    // 3. Live Principal Moment of Inertia Tensor (Ix pitch, Iy roll, Iz yaw) + RCS Nozzle Torques (r × F)
+    // 3. Live Principal Moment of Inertia Tensor + RCS Nozzle Torques + Engine TVC Gimbal Jacobians!
     let ix = 0;
     let iy = 0;
     let iz = 0;
     const partShipQuat = new THREE.Quaternion();
     const arm = new THREE.Vector3();
     const forceShip = new THREE.Vector3();
+    const dfPitch = new THREE.Vector3();
+    const dfYaw = new THREE.Vector3();
 
     for (let i = 0; i < this.vessel.flightParts.length; i++) {
       const p = this.vessel.flightParts[i];
@@ -4375,15 +5141,63 @@ export class FlightSceneController {
           else rcsNegNm.z += -tauNm.z;
         }
       }
+
+      if (p.engineGimbalRig) {
+        const def = PART_MAP[p.defId];
+        const eng = def?.engine;
+        const enabled = Boolean(eng && this.enabledEngineDefs.has(p.defId));
+        const hasFuel = Boolean(eng && this.propCurrent[eng.propellant] > 0.05);
+        let firingThrustN = 0;
+        if (enabled && hasFuel && eng && this.throttle > 0.005) {
+          const perf = getEngineCurrentPerformance(def, this.vasimrMode);
+          const atmoRatio =
+            perf.ispSec > 0
+              ? Math.max(0.05, (perf.ispSec * (1 - atmoPressFrac) + eng.ispSeaLevelSec * atmoPressFrac) / perf.ispSec)
+              : 1;
+          firingThrustN = perf.thrustKN * 1000 * this.throttle * atmoRatio;
+        }
+
+        partShipQuat.copy(p.anchorGroup.quaternion).multiply(p.unitGroup.quaternion);
+        arm.copy(p.localCenter).sub(comLocal);
+        const sinMax = Math.sin(p.engineGimbalRig.maxGimbalRad);
+        const refForce = Math.max(1, firingThrustN);
+
+        // Positive pivot X rotation tilts exhaust toward -Z -> thrust shifts toward +Z; positive Z tilts exhaust +X -> thrust shifts -X
+        dfPitch.set(0, 0, 1).applyQuaternion(partShipQuat).multiplyScalar(refForce * sinMax);
+        dfYaw.set(-1, 0, 0).applyQuaternion(partShipQuat).multiplyScalar(refForce * sinMax);
+
+        const tauPitchRef = new THREE.Vector3().crossVectors(arm, dfPitch);
+        const tauYawRef = new THREE.Vector3().crossVectors(arm, dfYaw);
+        const dryPitchSign = tauPitchRef.x < 0 ? -1 : 1;
+        const dryYawSign = tauYawRef.z < 0 ? -1 : 1;
+
+        const tauPitchMax = firingThrustN > 0 ? tauPitchRef : new THREE.Vector3();
+        const tauYawMax = firingThrustN > 0 ? tauYawRef : new THREE.Vector3();
+        if (firingThrustN > 0) {
+          gimbalMaxNm.x += Math.hypot(tauPitchMax.x, tauYawMax.x);
+          gimbalMaxNm.y += Math.hypot(tauPitchMax.y, tauYawMax.y);
+          gimbalMaxNm.z += Math.hypot(tauPitchMax.z, tauYawMax.z);
+        }
+
+        gimbals.push({
+          rig: p.engineGimbalRig,
+          enabled,
+          firingThrustN,
+          tauPitchMax,
+          tauYawMax,
+          dryPitchSign,
+          dryYawSign,
+        });
+      }
     }
 
     inertia.set(Math.max(1.5e4, ix), Math.max(8e3, iy), Math.max(1.5e4, iz));
-    return { comLocal, inertia, rwMaxNm, rcsPosNm, rcsNegNm, nozzles };
+    return { comLocal, inertia, rwMaxNm, gimbalMaxNm, rcsPosNm, rcsNegNm, nozzles, gimbals };
   }
 
   private updateAttitude(
     dtSim: number,
-    _dtReal: number,
+    dtReal: number,
     aeroTorqueLocalNm: THREE.Vector3,
     wetMassKg: number,
     totalTimeSec: number
@@ -4400,9 +5214,19 @@ export class FlightSceneController {
       }
     };
 
+    const relaxGimbals = () => {
+      const rate = Math.exp(-10 * dtReal);
+      for (const g of dyn.gimbals) {
+        g.rig.currentPitchRad *= rate;
+        g.rig.currentYawRad *= rate;
+        g.rig.pivot.rotation.set(g.rig.currentPitchRad, 0, g.rig.currentYawRad);
+      }
+    };
+
     // Over 10× timewarp: inputs & active control torques are disabled, but the ship continues spinning at timewarp speed!
     if (this.timeWarp > 10) {
       silenceRcsPlumes();
+      relaxGimbals();
       const omegaMag = this.angularVel.length();
       if (omegaMag > 1e-7 && Number.isFinite(omegaMag)) {
         const axis = this.angularVel.clone().divideScalar(omegaMag);
@@ -4470,12 +5294,15 @@ export class FlightSceneController {
     const thetaErr = new THREE.Vector3();
     const tLocal = new THREE.Vector3();
     const uCmd = new THREE.Vector3();
+    const uGimbal = new THREE.Vector3();
     const uRcs = new THREE.Vector3();
     const tauCtrl = new THREE.Vector3();
     const dq = new THREE.Quaternion();
     const omegaAxis = new THREE.Vector3();
     const nozzleRawThr = new Float32Array(dyn.nozzles.length);
     const lastNozzleThrottles = new Float32Array(dyn.nozzles.length);
+    const lastGimbalPitch = new Float32Array(dyn.gimbals.length);
+    const lastGimbalYaw = new Float32Array(dyn.gimbals.length);
 
     const computePdEffort = (
       errRad: number,
@@ -4509,12 +5336,12 @@ export class FlightSceneController {
       const rcsNegY = hasRcsFuel ? dyn.rcsNegNm.y : 0;
       const rcsNegZ = hasRcsFuel ? dyn.rcsNegNm.z : 0;
 
-      const totalPosX = dyn.rwMaxNm.x + rcsPosX;
-      const totalPosY = dyn.rwMaxNm.y + rcsPosY;
-      const totalPosZ = dyn.rwMaxNm.z + rcsPosZ;
-      const totalNegX = dyn.rwMaxNm.x + rcsNegX;
-      const totalNegY = dyn.rwMaxNm.y + rcsNegY;
-      const totalNegZ = dyn.rwMaxNm.z + rcsNegZ;
+      const totalPosX = dyn.rwMaxNm.x + dyn.gimbalMaxNm.x + rcsPosX;
+      const totalPosY = dyn.rwMaxNm.y + dyn.gimbalMaxNm.y + rcsPosY;
+      const totalPosZ = dyn.rwMaxNm.z + dyn.gimbalMaxNm.z + rcsPosZ;
+      const totalNegX = dyn.rwMaxNm.x + dyn.gimbalMaxNm.x + rcsNegX;
+      const totalNegY = dyn.rwMaxNm.y + dyn.gimbalMaxNm.y + rcsNegY;
+      const totalNegZ = dyn.rwMaxNm.z + dyn.gimbalMaxNm.z + rcsNegZ;
 
       let manualAxisX = false;
       let manualAxisY = false;
@@ -4577,36 +5404,94 @@ export class FlightSceneController {
         uCmd.z = computePdEffort(thetaErr.z, this.angularVel.z, totalPosZ, totalNegZ, iz);
       }
 
-      // 1. Allocate control effort between propellantless Aegis Bridge reaction wheels & fuel-burning RCS thrusters
+      // 1. Allocate control effort: Reaction Wheels -> Firing TVC Engine Gimbals -> RCS Thrusters!
       if (!hasCrew) {
         tauCtrl.set(0, 0, 0);
+        uGimbal.set(0, 0, 0);
         uRcs.set(0, 0, 0);
       } else {
         const splitAxis = (
           u: number,
           isManual: boolean,
           rwMax: number,
+          gimMax: number,
           rcsPos: number,
           rcsNeg: number
-        ): { rwNm: number; rcsU: number } => {
+        ): { rwNm: number; gimU: number; rcsU: number } => {
           if (isManual) {
-            return { rwNm: u * rwMax, rcsU: hasRcsFuel ? u : 0 };
+            return { rwNm: u * rwMax, gimU: u, rcsU: hasRcsFuel ? u : 0 };
           }
-          const avail = u >= 0 ? rwMax + rcsPos : rwMax + rcsNeg;
+          const avail = u >= 0 ? rwMax + gimMax + rcsPos : rwMax + gimMax + rcsNeg;
           const tauDes = u * avail;
           const rwNm = Math.max(-rwMax, Math.min(rwMax, tauDes));
-          const rem = tauDes - rwNm;
+          let rem = tauDes - rwNm;
+          let gimU = 0;
+          if (gimMax > 1) {
+            const gimNm = Math.max(-gimMax, Math.min(gimMax, rem));
+            gimU = gimNm / gimMax;
+            rem -= gimNm;
+          }
           const rcsAvail = rem >= 0 ? rcsPos : rcsNeg;
           const rcsU =
             hasRcsFuel && rcsAvail > 1 ? Math.max(-1, Math.min(1, rem / rcsAvail)) : 0;
-          return { rwNm, rcsU };
+          return { rwNm, gimU, rcsU };
         };
 
-        const spX = splitAxis(uCmd.x, manualAxisX, dyn.rwMaxNm.x, rcsPosX, rcsNegX);
-        const spY = splitAxis(uCmd.y, manualAxisY, dyn.rwMaxNm.y, rcsPosY, rcsNegY);
-        const spZ = splitAxis(uCmd.z, manualAxisZ, dyn.rwMaxNm.z, rcsPosZ, rcsNegZ);
+        const spX = splitAxis(uCmd.x, manualAxisX, dyn.rwMaxNm.x, dyn.gimbalMaxNm.x, rcsPosX, rcsNegX);
+        const spY = splitAxis(uCmd.y, manualAxisY, dyn.rwMaxNm.y, dyn.gimbalMaxNm.y, rcsPosY, rcsNegY);
+        const spZ = splitAxis(uCmd.z, manualAxisZ, dyn.rwMaxNm.z, dyn.gimbalMaxNm.z, rcsPosZ, rcsNegZ);
         tauCtrl.set(spX.rwNm, spY.rwNm, spZ.rwNm);
+        uGimbal.set(spX.gimU, spY.gimU, spZ.gimU);
         uRcs.set(spX.rcsU, spY.rcsU, spZ.rcsU);
+      }
+
+      // 1B. Real ±15° Thrust-Vectoring Gimbal torque on every firing Raptor-V engine!
+      for (let i = 0; i < dyn.gimbals.length; i++) {
+        const g = dyn.gimbals[i];
+        if (!hasCrew || !g.enabled) {
+          lastGimbalPitch[i] = 0;
+          lastGimbalYaw[i] = 0;
+          continue;
+        }
+        let gp = 0;
+        let gy = 0;
+        if (g.firingThrustN > 10) {
+          const tpLen = g.tauPitchMax.length();
+          const tyLen = g.tauYawMax.length();
+          // Project desired TVC command onto each gimbal axis's physical torque sensitivity vector!
+          if (tpLen > 1) {
+            gp =
+              (uGimbal.x * g.tauPitchMax.x +
+                uGimbal.y * g.tauPitchMax.y +
+                uGimbal.z * g.tauPitchMax.z) /
+              tpLen;
+          }
+          if (tyLen > 1) {
+            gy =
+              (uGimbal.x * g.tauYawMax.x +
+                uGimbal.y * g.tauYawMax.y +
+                uGimbal.z * g.tauYawMax.z) /
+              tyLen;
+          }
+          const mag = Math.hypot(gp, gy);
+          if (mag > 1) {
+            gp /= mag;
+            gy /= mag;
+          }
+          tauCtrl.addScaledVector(g.tauPitchMax, gp);
+          tauCtrl.addScaledVector(g.tauYawMax, gy);
+        } else if (manualPitch !== 0 || manualYaw !== 0) {
+          // Dry hydraulic actuator gimbal test when pilot holds W/S/A/D at 0 throttle (0 physical torque)
+          gp = manualPitch * g.dryPitchSign;
+          gy = manualYaw * g.dryYawSign;
+          const mag = Math.hypot(gp, gy);
+          if (mag > 1) {
+            gp /= mag;
+            gy /= mag;
+          }
+        }
+        lastGimbalPitch[i] = gp;
+        lastGimbalYaw[i] = gy;
       }
 
       // 2. Placement-dependent RCS thruster torques: sum of (r_k - CoM) × F_{k,j}, draining onboard propellant!
@@ -4680,6 +5565,17 @@ export class FlightSceneController {
         dq.setFromAxisAngle(omegaAxis, (omegaMag * h) % (Math.PI * 2));
         this.shipQuat.multiply(dq).normalize();
       }
+    }
+
+    // Smoothly actuate Raptor-V 15° TVC hydraulic gimbal pivots!
+    const slewAlpha = 1 - Math.exp(-16 * dtReal);
+    for (let i = 0; i < dyn.gimbals.length; i++) {
+      const g = dyn.gimbals[i];
+      const targetP = lastGimbalPitch[i] * g.rig.maxGimbalRad;
+      const targetY = lastGimbalYaw[i] * g.rig.maxGimbalRad;
+      g.rig.currentPitchRad += (targetP - g.rig.currentPitchRad) * slewAlpha;
+      g.rig.currentYawRad += (targetY - g.rig.currentYawRad) * slewAlpha;
+      g.rig.pivot.rotation.set(g.rig.currentPitchRad, 0, g.rig.currentYawRad);
     }
 
     // Update live 3D volumetric cold-gas RCS exhaust plumes on every firing nozzle!
@@ -4777,19 +5673,110 @@ export class FlightSceneController {
   ): void {
     this.updateCameraRig(dtReal);
 
-    // Sync sunlight across Celestial Scene AND apply real planetary umbra/penumbra shadow onto Spacecraft!
+    // Sync sunlight across Celestial Scene AND apply real planetary umbra/penumbra shadow + atmospheric extinction!
     this.celestialSunLight.position.copy(sunDirThree).multiplyScalar(2000);
     this.shipSunLight.position.copy(sunDirThree).multiplyScalar(2000);
-    this.shipSunLight.intensity = 3.1 * shadow.sunlightFactor;
-    if (shadow.penumbraWarmth > 0.005) {
-      // Warm orbital sunset atmospheric reddening across Earth/Mars penumbra terminator!
-      const w = shadow.penumbraWarmth;
-      this.shipSunLight.color.setRGB(1.0, 1.0 - 0.52 * w, 1.0 - 0.78 * w);
+
+    const activeBodyLit = CELESTIAL_BODIES[this.bodyId];
+    const rMagLit = Math.max(1, vLen(this.pos));
+    const altLitM = Math.max(0, rMagLit - activeBodyLit.radiusM);
+    const localUpLit =
+      this.bodyId !== 'sun'
+        ? new THREE.Vector3(this.pos.x / rMagLit, this.pos.y / rMagLit, this.pos.z / rMagLit)
+        : new THREE.Vector3(0, 1, 0);
+
+    // Orient HemisphereLight dynamically along true local planetary radial vertical!
+    this.shipAmbientLight.position.copy(localUpLit);
+
+    const sunElev = localUpLit.dot(sunDirThree);
+    const dayFactor = THREE.MathUtils.smoothstep(sunElev, -0.14, 0.34);
+    const twilightFactor = Math.exp(-Math.pow((sunElev - 0.02) / 0.16, 2));
+    const atmoTopLit = activeBodyLit.atmosphere?.topAltM ?? 0;
+    const atmoLow =
+      atmoTopLit > 0 ? 1 - THREE.MathUtils.smoothstep(altLitM, 0, atmoTopLit * 0.72) : 0;
+    const planetProx =
+      this.bodyId !== 'sun'
+        ? Math.min(1, Math.pow(activeBodyLit.radiusM / (activeBodyLit.radiusM + altLitM), 2))
+        : 0;
+
+    // Slight atmospheric attenuation & sunset warmth for direct sunlight near planetary horizons
+    const horizonExtinction =
+      atmoLow > 0.01 ? 1 - atmoLow * 0.28 * (1 - THREE.MathUtils.smoothstep(sunElev, 0.0, 0.4)) : 1;
+    this.shipSunLight.intensity = 3.45 * shadow.sunlightFactor * horizonExtinction;
+    const totalWarmth = Math.min(
+      1,
+      shadow.penumbraWarmth + atmoLow * twilightFactor * (this.bodyId === 'earth' ? 0.55 : 0.35)
+    );
+    if (totalWarmth > 0.005) {
+      const w = totalWarmth;
+      this.shipSunLight.color.setRGB(1.0, 1.0 - 0.46 * w, 1.0 - 0.74 * w);
     } else {
-      this.shipSunLight.color.setRGB(1.0, 1.0, 1.0);
+      this.shipSunLight.color.setRGB(1.0, 0.992, 0.978);
     }
-    // Deepen spacecraft ambient fill inside planetary umbra shadow while preserving subtle starlight/earthshine
-    this.shipAmbientLight.intensity = 0.09 + 0.33 * shadow.sunlightFactor;
+
+    // Physically motivated planetary sky-dome + planetshine ground-bounce ambient lighting!
+    const skyCol = new THREE.Color(0x090d16);
+    const groundCol = new THREE.Color(0x05070c);
+    let ambIntensity = 0.045;
+
+    if (this.bodyId === 'earth') {
+      const daySky = new THREE.Color(0x528ee0);
+      const duskSky = new THREE.Color(0x8e5d64);
+      const nightSky = new THREE.Color(0x091020);
+      const atmoSky = nightSky.clone().lerp(daySky, dayFactor).lerp(duskSky, twilightFactor * 0.45);
+      const spaceSky = new THREE.Color(0x0a101d);
+      skyCol.copy(spaceSky).lerp(atmoSky, atmoLow);
+
+      const atmoGround = new THREE.Color(0x080c14).lerp(new THREE.Color(0x465242), dayFactor);
+      const earthshine = new THREE.Color(0x080e1a).lerp(
+        new THREE.Color(0x4c82d4),
+        dayFactor * planetProx
+      );
+      groundCol.copy(earthshine).lerp(atmoGround, atmoLow);
+
+      const spaceAmb = 0.05 + 0.24 * planetProx * dayFactor;
+      const atmoAmb = 0.06 + 0.38 * dayFactor + 0.07 * twilightFactor;
+      ambIntensity = THREE.MathUtils.lerp(spaceAmb, atmoAmb, atmoLow);
+    } else if (this.bodyId === 'mars') {
+      const daySky = new THREE.Color(0xc9825c);
+      const duskSky = new THREE.Color(0x626282); // Real Martian blue-tinted twilight!
+      const nightSky = new THREE.Color(0x080910);
+      const atmoSky = nightSky.clone().lerp(daySky, dayFactor).lerp(duskSky, twilightFactor * 0.5);
+      const spaceSky = new THREE.Color(0x090c16);
+      skyCol.copy(spaceSky).lerp(atmoSky, atmoLow);
+
+      const atmoGround = new THREE.Color(0x0a0808).lerp(new THREE.Color(0x7e4a33), dayFactor);
+      const marsshine = new THREE.Color(0x09080c).lerp(
+        new THREE.Color(0x9e5e3e),
+        dayFactor * planetProx
+      );
+      groundCol.copy(marsshine).lerp(atmoGround, atmoLow);
+
+      const spaceAmb = 0.045 + 0.16 * planetProx * dayFactor;
+      const atmoAmb = 0.05 + 0.27 * dayFactor + 0.05 * twilightFactor;
+      ambIntensity = THREE.MathUtils.lerp(spaceAmb, atmoAmb, atmoLow);
+    } else if (this.bodyId === 'moon') {
+      // Airless Moon: pitch-dark starlit sky overhead, crisp sunlit silver-grey regolith albedo bounce from below!
+      skyCol.setHex(0x080b12);
+      groundCol.setHex(0x05070b).lerp(new THREE.Color(0x727780), dayFactor * planetProx);
+      ambIntensity = 0.038 + 0.19 * planetProx * dayFactor;
+    } else if (this.bodyId === 'jupiter') {
+      // Deep space overhead, warm ochre-cream cloud-deck planetshine from below!
+      skyCol.setHex(0x0b0e17);
+      groundCol.setHex(0x08080c).lerp(new THREE.Color(0xc49c6e), dayFactor * planetProx);
+      ambIntensity = 0.045 + 0.24 * planetProx * dayFactor;
+    } else {
+      // Interplanetary deep space
+      skyCol.setHex(0x0b101c);
+      groundCol.setHex(0x06080f);
+      ambIntensity = 0.042;
+    }
+
+    // Eclipse attenuation inside planetary umbra
+    const eclipseDim = 0.35 + 0.65 * shadow.sunlightFactor;
+    this.shipAmbientLight.color.copy(skyCol);
+    this.shipAmbientLight.groundColor.copy(groundCol);
+    this.shipAmbientLight.intensity = Math.max(0.03, ambIntensity * eclipseDim);
 
     // Physically accurate sidereal planetary rotation driven strictly by simulated MET (scales 1:1 with timewarp!)
     for (const bid of ['earth', 'moon', 'mars', 'jupiter'] as BodyId[]) {
@@ -4817,7 +5804,8 @@ export class FlightSceneController {
         activePlumes.push(...fp.plumes);
       }
 
-      updateRadiatorMaterials(intactRadMats, this.coreTempK);
+      const radGlowTempK = 275 + (this.coreTempK - 275) * this.radiatorDeployFrac;
+      updateRadiatorMaterials(intactRadMats, radGlowTempK);
       updateRadiatorMaterials(intactTpsMats, Math.min(1050, this.skinTempK * 0.65));
 
       const altNowM = Math.max(0, vLen(this.pos) - CELESTIAL_BODIES[this.bodyId].radiusM);
@@ -4862,7 +5850,6 @@ export class FlightSceneController {
 
     if (!this.mapView) {
       // ================= DUAL-CAMERA TRUE-SCALE SPACECRAFT VIEW =================
-      this.mapShipBeacon.visible = false;
       this.mapReferenceOrbits.visible = false;
 
       // Sync Celestial Camera orientation & true 1:1 km parallax directly to Ship Camera!
@@ -4904,7 +5891,6 @@ export class FlightSceneController {
       );
     } else {
       // ================= TRUE-SCALE MANUAL-ZOOM SOLAR / ORBITAL MAP VIEW =================
-      this.mapShipBeacon.visible = !this.destroyed;
       this.mapReferenceOrbits.visible = true;
 
       this.celestialCamera.position.copy(this.shipCamera.position);
@@ -4971,14 +5957,6 @@ export class FlightSceneController {
         (ring.material as THREE.LineBasicMaterial).opacity = op;
       }
 
-      this.mapShipBeacon.position.set(
-        this.pos.x * KM_PER_M,
-        this.pos.y * KM_PER_M,
-        this.pos.z * KM_PER_M
-      );
-      const mapCamDist = this.celestialCamera.position.distanceTo(this.mapShipBeacon.position);
-      this.mapShipBeacon.scale.setScalar(Math.max(24, mapCamDist * 0.0012));
-
       const trajPoints = sampleOrbitTrajectory(elements, 144);
       const lineVerts = new Float32Array(trajPoints.length * 3);
       for (let i = 0; i < trajPoints.length; i++) {
@@ -4990,11 +5968,11 @@ export class FlightSceneController {
       this.orbitLine.geometry.computeBoundingSphere();
     }
 
-    // Project 60 FPS floating Planet / Moon / Sun Labels for EVERY celestial body!
+    // Project 60 FPS floating Planet / Moon / Sun / Map-View Ship UI Labels!
     this.updateCelestialLabels(shipHelio, activeBody.radiusM);
 
-    // Update Rayleigh/Mie Atmospheric Scattering Shader Uniforms
-    for (const bid of ['earth', 'mars', 'jupiter'] as BodyId[]) {
+    // Update Rayleigh/Mie Atmospheric Scattering Shader Uniforms (Earth & Mars)
+    for (const bid of ['earth', 'mars'] as BodyId[]) {
       const atmo = this.atmosphereShaders[bid];
       const mesh = this.bodyMeshes[bid];
       if (!atmo || !mesh.visible) continue;
@@ -5004,11 +5982,26 @@ export class FlightSceneController {
       atmo.haloMesh.visible = showAtmo;
       atmo.surfaceHazeMesh.visible = showAtmo;
       if (!showAtmo) continue;
-      const atmoRatio = bid === 'earth' ? 1.055 : bid === 'mars' ? 1.062 : 1.042;
+      const atmoRatio = bid === 'earth' ? 1.055 : 1.062;
       atmo.uniforms.uSunDir.value.copy(sunDirThree);
       atmo.uniforms.uPlanetCenter.value.copy(mesh.position);
       atmo.uniforms.uPlanetRadius.value = rVis;
       atmo.uniforms.uAtmoRadius.value = rVis * atmoRatio;
+    }
+
+    // Update Jupiter's Unified Banded Deep-Atmosphere Shader!
+    if (this.jupiterAtmosphere && this.bodyMeshes.jupiter.visible) {
+      const jMesh = this.bodyMeshes.jupiter;
+      const rVis = jMesh.scale.x;
+      const distCam = this.celestialCamera.position.distanceTo(jMesh.position);
+      const jAtmo = this.jupiterAtmosphere;
+      jAtmo.limbHaloMesh.visible = distCam < rVis * 75;
+      jAtmo.uniforms.uSunDir.value.copy(sunDirThree);
+      jAtmo.uniforms.uPlanetCenter.value.copy(jMesh.position);
+      jAtmo.uniforms.uPlanetRadius.value = rVis;
+      jAtmo.uniforms.uAtmoRadius.value = rVis * 1.036;
+      jAtmo.uniforms.uRotY.value = jMesh.rotation.y;
+      jAtmo.uniforms.uTime.value = timeSec;
     }
   }
 
@@ -5087,6 +6080,76 @@ export class FlightSceneController {
         visible: onScreen,
         isTinyDot: angPx < 4.5,
         isActiveBody: isActive,
+      });
+    }
+
+    // Green 2D UI Ship Dot + Label in Orbital / Solar Map View (replaces 3D octahedron!)
+    if (this.mapView && !this.destroyed) {
+      const KM_PER_M = 0.001;
+      const shipMapPos = new THREE.Vector3(
+        this.pos.x * KM_PER_M,
+        this.pos.y * KM_PER_M,
+        this.pos.z * KM_PER_M
+      );
+      const toShip = shipMapPos.clone().sub(camPos);
+      const shipDistKm = toShip.length();
+      const inFront = toShip.dot(camFwd) > 0;
+      const ndc = shipMapPos.clone().project(this.celestialCamera);
+      const sx = (ndc.x * 0.5 + 0.5) * this.viewportW;
+      const sy = (-ndc.y * 0.5 + 0.5) * this.viewportH;
+
+      // Hide ship marker only if occluded behind an intervening solid planet sphere
+      let occluded = false;
+      if (inFront && shipDistKm > 0.01) {
+        const rayDir = toShip.clone().divideScalar(shipDistKm);
+        for (const bid of ['earth', 'moon', 'mars', 'jupiter'] as BodyId[]) {
+          const m = this.bodyMeshes[bid];
+          if (!m.visible) continue;
+          const oc = m.position.clone().sub(camPos);
+          const proj = oc.dot(rayDir);
+          if (proj > 0 && proj < shipDistKm) {
+            const perpSq = oc.lengthSq() - proj * proj;
+            const rOcc = m.scale.x * 0.992;
+            if (perpSq < rOcc * rOcc) {
+              occluded = true;
+              break;
+            }
+          }
+        }
+      }
+
+      const onScreen =
+        inFront &&
+        !occluded &&
+        ndc.z <= 1.0 &&
+        sx >= -20 &&
+        sx <= this.viewportW + 20 &&
+        sy >= -20 &&
+        sy <= this.viewportH + 20;
+
+      const craftName = this.blueprint?.name || 'SPACECRAFT';
+      out.push({
+        id: 'ship',
+        name: craftName,
+        distText: `ALT ${fmtPlanetDist(Math.max(0, altActiveM))}`,
+        colorHex: '#32e88a',
+        x: sx,
+        y: sy,
+        visible: onScreen,
+        isTinyDot: false,
+        isActiveBody: false,
+      });
+    } else {
+      out.push({
+        id: 'ship',
+        name: '',
+        distText: '',
+        colorHex: '#32e88a',
+        x: 0,
+        y: 0,
+        visible: false,
+        isTinyDot: false,
+        isActiveBody: false,
       });
     }
 

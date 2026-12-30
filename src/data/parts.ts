@@ -437,7 +437,7 @@ export const PART_CATALOG: PartDefinition[] = [
     shortName: 'Methalox Vac',
     category: 'engines',
     description:
-      'Full-flow staged-combustion LCH₄/LOX engine with giant radiatively cooled vacuum bell. 2.5 MN thrust, 382 s Isp, zero nuclear radiation, minimal radiator load.',
+      'Full-flow staged-combustion LCH₄/LOX engine with parabolic radiatively cooled vacuum bell & ±15° TVC gimbal. 2.5 MN thrust, 382 s Isp, zero nuclear radiation, minimal radiator load.',
     attachMode: 'both',
     radialOrientation: 'vertical',
     diameter: 3.6,
@@ -448,6 +448,7 @@ export const PART_CATALOG: PartDefinition[] = [
       thrustKN: 2500,
       ispSec: 382,
       ispSeaLevelSec: 265,
+      gimbalDeg: 15,
       activePowerKW: 18,
       standbyPowerKW: 1.5,
       activeHeatKW: 45,

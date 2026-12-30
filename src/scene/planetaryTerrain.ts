@@ -180,7 +180,15 @@ interface PixelMapData {
   data: Uint8ClampedArray;
 }
 
+interface DemGridData {
+  width: number;
+  height: number;
+  /** Exact real-world elevation in meters (NASA MOLA / LOLA / NOAA ETOPO2) */
+  elevM: Float32Array;
+}
+
 const planetMapPixels: Partial<Record<BodyId, PixelMapData>> = {};
+const planetDemGrids: Partial<Record<BodyId, DemGridData>> = {};
 let planetMapsVersion = 0;
 let planetMapsLoadingStarted = false;
 
@@ -188,8 +196,8 @@ function loadImageToPixels(bodyId: BodyId, url: string): void {
   const img = new Image();
   img.crossOrigin = 'anonymous';
   img.onload = () => {
-    const w = Math.min(1024, img.naturalWidth || 1024);
-    const h = Math.min(512, img.naturalHeight || 512);
+    const w = Math.min(2048, img.naturalWidth || 2048);
+    const h = Math.min(1024, img.naturalHeight || 1024);
     const c = document.createElement('canvas');
     c.width = w;
     c.height = h;
@@ -203,12 +211,179 @@ function loadImageToPixels(bodyId: BodyId, url: string): void {
   img.src = url;
 }
 
+/**
+ * Decodes our lossless 16-bit RG-packed global planetary DEM PNG (NASA MOLA / NASA LOLA / NOAA ETOPO2)
+ * into a native Float32Array of exact real-world meters!
+ */
+function loadDemGrid(bodyId: BodyId, url: string, minM: number, maxM: number): void {
+  const img = new Image();
+  img.crossOrigin = 'anonymous';
+  img.onload = () => {
+    const w = img.naturalWidth;
+    const h = img.naturalHeight;
+    if (!w || !h) return;
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(img, 0, 0, w, h);
+    const d = ctx.getImageData(0, 0, w, h).data;
+    const count = w * h;
+    const elevM = new Float32Array(count);
+    const scale = (maxM - minM) / 65535;
+    for (let i = 0; i < count; i++) {
+      const p = i * 4;
+      const u16 = (d[p] << 8) | d[p + 1];
+      elevM[i] = minM + u16 * scale;
+    }
+    planetDemGrids[bodyId] = { width: w, height: h, elevM };
+    planetMapsVersion++;
+  };
+  img.src = url;
+}
+
 function ensurePlanetMapsLoaded(): void {
   if (planetMapsLoadingStarted) return;
   planetMapsLoadingStarted = true;
   loadImageToPixels('earth', '/textures/earth_day.jpg');
   loadImageToPixels('moon', '/textures/moon.jpg');
   loadImageToPixels('mars', '/textures/mars.jpg');
+  loadDemGrid('mars', '/textures/mars_dem.png', -9000, 22000);
+  loadDemGrid('moon', '/textures/moon_dem.png', -10000, 11000);
+  loadDemGrid('earth', '/textures/earth_dem.png', -11000, 9000);
+}
+
+export function hasRealDemLoaded(bodyId: BodyId): boolean {
+  return Boolean(planetDemGrids[bodyId]);
+}
+
+/** Catmull-Rom 1D cubic interpolation helper for silky-smooth, ridge-preserving DEM terrain */
+function catmullRom(p0: number, p1: number, p2: number, p3: number, t: number): number {
+  const t2 = t * t;
+  const t3 = t2 * t;
+  return (
+    0.5 *
+    (2 * p1 +
+      (-p0 + p2) * t +
+      (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
+      (-p0 + 3 * p1 - 3 * p2 + p3) * t3)
+  );
+}
+
+/**
+ * Bicubically samples the real global NASA MOLA / LOLA / NOAA ETOPO2 digital elevation model
+ * in exact physical meters at body-fixed unit normal (nx, ny, nz).
+ */
+function sampleRealDemHeightM(
+  bodyId: BodyId,
+  nx: number,
+  ny: number,
+  nz: number
+): number | null {
+  const dem = planetDemGrids[bodyId];
+  if (!dem) return null;
+
+  let phi = Math.atan2(nz, -nx);
+  if (phi < 0) phi += Math.PI * 2;
+  const u = phi / (Math.PI * 2);
+  const theta = Math.acos(Math.max(-1, Math.min(1, ny)));
+  const v = theta / Math.PI;
+
+  const w = dem.width;
+  const h = dem.height;
+  const fx = u * w - 0.5;
+  const fy = v * h - 0.5;
+  const ix = Math.floor(fx);
+  const iy = Math.floor(fy);
+  const tx = fx - ix;
+  const ty = fy - iy;
+
+  const data = dem.elevM;
+  const xm1 = ((ix - 1) % w + w) % w;
+  const x0 = ((ix % w) + w) % w;
+  const x1 = (ix + 1 + w) % w;
+  const x2 = (ix + 2 + w) % w;
+
+  const sampleRow = (ry: number): number => {
+    const cy = ry < 0 ? 0 : ry >= h ? h - 1 : ry;
+    const rowOff = cy * w;
+    return catmullRom(
+      data[rowOff + xm1],
+      data[rowOff + x0],
+      data[rowOff + x1],
+      data[rowOff + x2],
+      tx
+    );
+  };
+
+  const r0 = sampleRow(iy - 1);
+  const r1 = sampleRow(iy);
+  const r2 = sampleRow(iy + 1);
+  const r3 = sampleRow(iy + 2);
+  return catmullRom(r0, r1, r2, r3, ty);
+}
+
+// High-resolution Grand Canyon Colorado River gorge polyline (lonDeg, latDeg, halfWidthKm, depthM)
+// Sharpens the iconic 16–24 km wide, 1.6 km deep Grand Canyon beyond 8 km global ETOPO2 grid spacing!
+const GRAND_CANYON_NODES: [number, number, number, number][] = [
+  [-111.78, 36.18, 7.5, 1150],
+  [-111.95, 36.04, 9.5, 1450],
+  [-112.12, 36.09, 11.5, 1580],
+  [-112.34, 36.20, 10.5, 1520],
+  [-112.56, 36.34, 9.5, 1420],
+  [-112.82, 36.28, 8.5, 1320],
+  [-113.10, 36.18, 8.0, 1180],
+  [-113.42, 35.86, 7.0, 950],
+];
+
+function sampleEarthGrandCanyonCarveM(nx: number, ny: number, nz: number): number {
+  // Ultra-fast early reject outside Arizona/Colorado Plateau bounding box (~99.95% of Earth!)
+  if (ny < 0.575 || ny > 0.606 || nx < -0.42 || nx > -0.24 || nz < 0.68 || nz > 0.80) {
+    return 0;
+  }
+  const latDeg = Math.asin(Math.max(-1, Math.min(1, ny))) * (180 / Math.PI);
+  let phi = Math.atan2(nz, -nx);
+  if (phi < 0) phi += Math.PI * 2;
+  const lonDeg = (phi / (Math.PI * 2)) * 360 - 180;
+  if (latDeg < 35.4 || latDeg > 36.8 || lonDeg < -113.8 || lonDeg > -111.3) {
+    return 0;
+  }
+
+  const cosLat = Math.cos(latDeg * (Math.PI / 180));
+  const kmPerDegLat = 111.32;
+  const kmPerDegLon = 111.32 * cosLat;
+
+  // Meander warp so the gorge walls have realistic temples, buttes & side alcoves
+  const warpLat = (fbm3D(nx * 260, ny * 260, nz * 260, 2) - 0.0) * 0.035;
+  const warpLon = (fbm3D(nx * 260 + 5.1, ny * 260 - 3.3, nz * 260 + 2.4, 2) - 0.0) * 0.045;
+  const pLon = lonDeg + warpLon;
+  const pLat = latDeg + warpLat;
+
+  let bestCarve = 0;
+  for (let i = 0; i < GRAND_CANYON_NODES.length - 1; i++) {
+    const [ax, ay, aw, ad] = GRAND_CANYON_NODES[i];
+    const [bx, by, bw, bd] = GRAND_CANYON_NODES[i + 1];
+    const abx = (bx - ax) * kmPerDegLon;
+    const aby = (by - ay) * kmPerDegLat;
+    const apx = (pLon - ax) * kmPerDegLon;
+    const apy = (pLat - ay) * kmPerDegLat;
+    const abLenSq = Math.max(0.01, abx * abx + aby * aby);
+    const t = Math.max(0, Math.min(1, (apx * abx + apy * aby) / abLenSq));
+    const dx = apx - abx * t;
+    const dy = apy - aby * t;
+    const distKm = Math.hypot(dx, dy);
+    const halfW = aw + (bw - aw) * t;
+    if (distKm >= halfW) continue;
+
+    const u = distKm / halfW; // 0 = Colorado River centerline, 1 = Rim
+    // Classic stepped Grand Canyon profile: steep Coconino/Redwall upper rim -> Tonto bench -> deep Inner Gorge!
+    const rimDrop = 1 - smoothstep01((u - 0.42) / 0.58);
+    const innerGorge = 1 - smoothstep01(u / 0.24);
+    const depth = (ad + (bd - ad) * t) * (rimDrop * 0.66 + innerGorge * 0.34);
+    if (depth > bestCarve) bestCarve = depth;
+  }
+  return bestCarve;
 }
 
 /**
@@ -330,10 +505,72 @@ function valleyChannelMask(noiseVal: number, halfWidth: number): number {
 }
 
 /**
- * Deterministic continuous multi-noise planetary terrain elevation in meters relative to radiusM.
- * Progressively activates deeper noise octaves smoothly as effScaleM shrinks when approaching!
- * Features planet-specific large hills, towering mountain massifs, deep carved valleys, canyons & rilles.
- * Passing effScaleM = 1.0 evaluates full 5-level surface detail (used by touchdown collisions).
+ * Fast real-altitude macro terrain elevation (meters relative to nominal planetary radiusM)
+ * driven directly by NASA MOLA (Mars), NASA LOLA (Moon), and NOAA ETOPO2 (Earth) global DEMs!
+ * Used by the Horizon Macro Terrain mesh extending all the way to the curved planetary horizon
+ * AND as the exact large-scale elevation foundation for high-detail near terrain.
+ */
+export function sampleMacroTerrainHeightM(
+  bodyId: BodyId,
+  nx: number,
+  ny: number,
+  nz: number
+): number {
+  const demH = sampleRealDemHeightM(bodyId, nx, ny, nz);
+
+  if (bodyId === 'mars') {
+    if (demH !== null) {
+      // Exact NASA MOLA real altitudes: Valles Marineris 7.5–9 km deep, Olympus Mons +21 km, Hellas -8 km!
+      return demH;
+    }
+    const [wx, wy, wz] = warpDomain3D(nx, ny, nz, 12, 0.055);
+    const dichotomy = fbm3D(wx * 9, wy * 9, wz * 9, 4) * 1150;
+    const shieldHills = Math.pow(Math.max(0, ridged3D(wx * 26, wy * 26, wz * 26, 4) - 0.18), 1.35) * 2450;
+    const riftField = fbm3D(wx * 21 + 2.5, wy * 21 - 5.1, wz * 21 + 1.3, 3);
+    const canyonCarve = Math.min(1.0, valleyChannelMask(riftField, 0.135) * 1.45) * 2150;
+    return dichotomy + shieldHills - canyonCarve;
+  }
+
+  if (bodyId === 'moon') {
+    if (demH !== null) {
+      // Exact NASA LOLA real lunar altitudes (-8.8 km South Pole–Aitken Basin to +10.5 km farside highlands)
+      return demH;
+    }
+    const [wx, wy, wz] = warpDomain3D(nx, ny, nz, 10, 0.045);
+    return (
+      fbm3D(wx * 8, wy * 8, wz * 8, 4) * 1450 +
+      Math.pow(Math.max(0, ridged3D(wx * 22, wy * 22, wz * 22, 4) - 0.24), 1.45) * 2150 +
+      craterField3D(nx * 55, ny * 55, nz * 55, 0.36) * 920
+    );
+  }
+
+  if (bodyId === 'earth') {
+    if (demH !== null) {
+      if (demH <= 0.5) return 0;
+      const gcCarve = sampleEarthGrandCanyonCarveM(nx, ny, nz);
+      if (gcCarve > 0) {
+        return Math.max(420, demH - gcCarve);
+      }
+      return demH;
+    }
+    if (planetMapPixels.earth && isEarthOceanPixel(nx, ny, nz)) return 0;
+    const [wx, wy, wz] = warpDomain3D(nx, ny, nz, 14, 0.048);
+    const continent = fbm3D(nx * 10, ny * 10, nz * 10, 4);
+    if (!planetMapPixels.earth && continent < -0.06) return 0;
+    const landMask = planetMapPixels.earth ? 1.0 : Math.min(1, (continent + 0.06) / 0.22);
+    const rollingHills = (fbm3D(wx * 38, wy * 38, wz * 38, 4) * 0.5 + 0.5) * 920;
+    const alpinePeaks =
+      Math.pow(Math.max(0, ridged3D(wx * 56, wy * 56, wz * 56, 4) - 0.22), 1.55) * 3200;
+    return Math.max(2.0, (rollingHills + alpinePeaks) * landMask);
+  }
+
+  return 0;
+}
+
+/**
+ * Deterministic continuous planetary terrain elevation in meters relative to radiusM.
+ * Combines real NASA MOLA / LOLA / NOAA ETOPO2 global altitude data with progressive
+ * multi-scale geological detail (stratified canyon walls, craters, ridges, rocks) as you approach!
  */
 export function sampleTerrainHeightM(
   bodyId: BodyId,
@@ -343,134 +580,81 @@ export function sampleTerrainHeightM(
   effScaleM = 1.0
 ): number {
   const [, w2, w3, w4, w5] = computeContinuousNoiseWeights(effScaleM);
+  const macroH = sampleMacroTerrainHeightM(bodyId, nx, ny, nz);
 
   if (bodyId === 'moon') {
-    // Domain-warped ancient lunar highland massifs (+2.5 km) vs sunken basaltic mare basins (-1.7 km)
-    const [wx, wy, wz] = warpDomain3D(nx, ny, nz, 10, 0.045);
-    const basinMacro = fbm3D(wx * 8, wy * 8, wz * 8, 4);
-    const massif = Math.pow(Math.max(0, ridged3D(wx * 22, wy * 22, wz * 22, 4) - 0.24), 1.45);
-    // Sinuous collapsed lava-tube rilles (deep narrow winding lunar valleys up to -460 m!)
-    const rilleNoise = fbm3D(wx * 38 + 4.2, wy * 38 - 1.9, wz * 38 + 2.7, 3);
-    const rilleDepth = valleyChannelMask(rilleNoise, 0.068) * 460;
-
-    let h =
-      basinMacro * 1450 +
-      massif * 2150 -
-      rilleDepth +
-      craterField3D(nx * 55, ny * 55, nz * 55, 0.36) * 920;
-
+    let h = macroH;
     if (w2 > 0.001) {
-      const midHills = fbm3D(nx * 165, ny * 165, nz * 165, 3) * 165;
-      h += (craterField3D(nx * 360, ny * 360, nz * 360, 0.34) * 210 + midHills) * w2;
+      const midHills = fbm3D(nx * 165, ny * 165, nz * 165, 3) * 115;
+      h += (craterField3D(nx * 360, ny * 360, nz * 360, 0.34) * 155 + midHills) * w2;
     }
     if (w3 > 0.001) {
       h +=
-        (craterField3D(nx * 2100, ny * 2100, nz * 2100, 0.28) * 34 +
-          (ridged3D(nx * 1350, ny * 1350, nz * 1350, 2) - 0.45) * 24) *
+        (craterField3D(nx * 2100, ny * 2100, nz * 2100, 0.28) * 32 +
+          (ridged3D(nx * 1350, ny * 1350, nz * 1350, 2) - 0.45) * 22) *
         w3;
     }
     if (w4 > 0.001) {
       const fine =
-        fbm3D(nx * 5800, ny * 5800, nz * 5800, 3) * 10.5 +
-        craterField3D(nx * 9200, ny * 9200, nz * 9200, 0.24) * 5.2;
+        fbm3D(nx * 5800, ny * 5800, nz * 5800, 3) * 9.0 +
+        craterField3D(nx * 9200, ny * 9200, nz * 9200, 0.24) * 4.8;
       h += fine * w4;
     }
     if (w5 > 0.001) {
-      h += fbm3D(nx * 25000, ny * 25000, nz * 25000, 2) * 2.1 * w5;
+      h += fbm3D(nx * 25000, ny * 25000, nz * 25000, 2) * 1.9 * w5;
     }
     return h;
   }
 
   if (bodyId === 'mars') {
-    // Mars: Dramatic Valles Marineris-style deep tectonic rift canyons (-2.2 km), towering volcanic massifs & terraced mesas (+3.1 km)!
-    const [wx, wy, wz] = warpDomain3D(nx, ny, nz, 12, 0.055);
-    const dichotomy = fbm3D(wx * 9, wy * 9, wz * 9, 4) * 1150;
-    const shieldHills = Math.pow(Math.max(0, ridged3D(wx * 26, wy * 26, wz * 26, 4) - 0.18), 1.35) * 2450;
-
-    // Deep winding Martian rift valleys / chasms with steep terraced walls & broad sediment floor
-    const riftField = fbm3D(wx * 21 + 2.5, wy * 21 - 5.1, wz * 21 + 1.3, 3);
-    const riftMask = valleyChannelMask(riftField, 0.135);
-    // Flat-bottomed canyon floor carve (clamps sharply near bottom like real Valles Marineris!)
-    const canyonCarve = Math.min(1.0, riftMask * 1.45) * 2150;
-
-    // Secondary tributary arroyos & dendritic gullies feeding into the deep chasms
-    const tributField = fbm3D(wx * 64 - 3.2, wy * 64 + 6.7, wz * 64 - 2.4, 2);
-    const tributCarve = valleyChannelMask(tributField, 0.11) * 440;
-
-    const macroRaw = dichotomy + shieldHills - canyonCarve - tributCarve;
-    // Apply geological sedimentary mesa terracing to highland slopes & canyon walls!
-    const macroTerraced = macroRaw * 0.68 + smoothTerrace(macroRaw, 380, 0.62) * 0.32;
-
-    let h = macroTerraced;
+    // Preserve exact real MOLA canyon & mountain altitudes while adding stratified sedimentary canyon ledges!
+    let h = macroH;
     if (w2 > 0.001) {
-      const rollingHills = fbm3D(nx * 130, ny * 130, nz * 130, 3) * 240;
-      const craters = craterField3D(nx * 310, ny * 310, nz * 310, 0.28) * 195;
-      h += (rollingHills + craters) * w2;
+      const terraced = smoothTerrace(macroH, 420, 0.56);
+      const strataMix = (terraced - macroH) * 0.26;
+      const rollingHills = fbm3D(nx * 145, ny * 145, nz * 145, 3) * 145;
+      const craters = craterField3D(nx * 320, ny * 320, nz * 320, 0.28) * 135;
+      h += (strataMix + rollingHills + craters) * w2;
     }
     if (w3 > 0.001) {
-      const yardangs = (ridged3D(nx * 1150, ny * 1150, nz * 1150, 3) - 0.42) * 62;
-      h += (fbm3D(nx * 1400, ny * 1400, nz * 1400, 3) * 52 + yardangs) * w3;
+      const yardangs = (ridged3D(nx * 1150, ny * 1150, nz * 1150, 3) - 0.42) * 52;
+      h += (fbm3D(nx * 1400, ny * 1400, nz * 1400, 3) * 42 + yardangs) * w3;
     }
     if (w4 > 0.001) {
-      h += fbm3D(nx * 7400, ny * 7400, nz * 7400, 3) * 9.5 * w4;
+      h += fbm3D(nx * 7400, ny * 7400, nz * 7400, 3) * 8.5 * w4;
     }
     if (w5 > 0.001) {
-      h += fbm3D(nx * 23000, ny * 23000, nz * 23000, 2) * 2.0 * w5;
+      h += fbm3D(nx * 23000, ny * 23000, nz * 23000, 2) * 1.8 * w5;
     }
     return h;
   }
 
   if (bodyId === 'earth') {
-    const [wx, wy, wz] = warpDomain3D(nx, ny, nz, 14, 0.048);
+    // Oceans sit flat at 0 m sea level!
+    if (macroH <= 0.5) return 0;
+    const coastFade = Math.min(1, macroH / 120);
+    const mountainFactor = Math.min(1.6, 0.35 + (macroH / 2200) * 1.25);
 
-    // Continental mountain belt modulation (creates distinct broad plains, big rolling hills, AND towering alpine peaks!)
-    const tectonicMask = smoothstep01((fbm3D(wx * 11, wy * 11, wz * 11, 3) + 0.38) / 0.85);
-    const rollingHills = (fbm3D(wx * 38, wy * 38, wz * 38, 4) * 0.5 + 0.5) * 920;
-    const alpinePeaks =
-      Math.pow(Math.max(0, ridged3D(wx * 56, wy * 56, wz * 56, 4) - 0.22), 1.55) *
-      3200 *
-      (0.28 + 0.72 * tectonicMask);
-
-    // Deep sinuous river valleys & glacial U-shaped canyons cutting cleanly between big hills!
-    const riverField = fbm3D(wx * 34 + 7.1, wy * 34 - 3.4, wz * 34 + 2.8, 3);
-    const valleyMask = valleyChannelMask(riverField, 0.145);
-    const gorgeField = fbm3D(wx * 92 - 2.1, wy * 92 + 5.6, wz * 92 - 4.7, 2);
-    const gorgeMask = valleyChannelMask(gorgeField, 0.11);
-
-    const buildEarthLand = (landMask: number): number => {
-      let h = (rollingHills + alpinePeaks) * landMask;
-      // Carve deep scenic valleys (up to -880 m relative to surrounding hills/ridges!) while keeping dry land >= 4 m
-      const valleyDrop = (valleyMask * 780 + gorgeMask * 260) * landMask;
-      h = Math.max(4.0, h - valleyDrop);
-
-      if (w2 > 0.001) {
-        const foothills =
-          (fbm3D(nx * 210, ny * 210, nz * 210, 3) * 0.5 + 0.5) * 260 +
-          (ridged3D(nx * 360, ny * 360, nz * 360, 2) - 0.42) * 145;
-        h += foothills * landMask * (1 - valleyMask * 0.55) * w2;
-      }
-      if (w3 > 0.001) {
-        const ravines = (ridged3D(nx * 1650, ny * 1650, nz * 1650, 3) - 0.4) * 46;
-        h += ravines * landMask * w3;
-      }
-      if (w4 > 0.001) {
-        h += fbm3D(nx * 5400, ny * 5400, nz * 5400, 2) * 10.5 * w4;
-      }
-      if (w5 > 0.001) {
-        h += fbm3D(nx * 18500, ny * 18500, nz * 18500, 2) * 1.9 * w5;
-      }
-      return Math.max(2.0, h);
-    };
-
-    if (planetMapPixels.earth) {
-      if (isEarthOceanPixel(nx, ny, nz)) return 0;
-      return buildEarthLand(1.0);
+    let h = macroH;
+    if (w2 > 0.001) {
+      // Stratified canyon ledges + sharp alpine sub-peaks on real mountain ranges
+      const terraceDelta = (smoothTerrace(macroH, 260, 0.52) - macroH) * 0.22;
+      const foothills =
+        fbm3D(nx * 210, ny * 210, nz * 210, 3) * 110 * mountainFactor +
+        (ridged3D(nx * 360, ny * 360, nz * 360, 2) - 0.42) * 135 * mountainFactor;
+      h += (terraceDelta + foothills) * coastFade * w2;
     }
-
-    const continent = fbm3D(nx * 10, ny * 10, nz * 10, 4);
-    if (continent < -0.06) return 0;
-    const landMask = Math.min(1, (continent + 0.06) / 0.22);
-    return buildEarthLand(landMask);
+    if (w3 > 0.001) {
+      const ravines = (ridged3D(nx * 1650, ny * 1650, nz * 1650, 3) - 0.4) * 38 * mountainFactor;
+      h += ravines * coastFade * w3;
+    }
+    if (w4 > 0.001) {
+      h += fbm3D(nx * 5400, ny * 5400, nz * 5400, 2) * 8.5 * coastFade * w4;
+    }
+    if (w5 > 0.001) {
+      h += fbm3D(nx * 18500, ny * 18500, nz * 18500, 2) * 1.6 * coastFade * w5;
+    }
+    return Math.max(1.5, h);
   }
 
   return 0;
@@ -559,10 +743,23 @@ function sampleTerrainVertexColor(
             )
           );
     target.multiplyScalar(reliefShade);
-    // Subtle alpine snow-cap whitening on Earth's highest sunlit mountain peaks (> 1,950 m)
-    if (bodyId === 'earth' && elevM > 1950) {
-      const snowMix = Math.min(0.85, (elevM - 1950) / 1100) * Math.max(0.25, 1 - slope * 0.85);
-      target.lerp(new THREE.Color(0.92, 0.95, 0.98), snowMix);
+    // Subtle alpine snow-cap whitening on Earth's highest sunlit mountain peaks (> 3,100 m)
+    // and warm stratified sandstone rim tint inside arid canyons (like Grand Canyon!)
+    if (bodyId === 'earth') {
+      if (elevM > 3100) {
+        const snowMix = Math.min(0.86, (elevM - 3100) / 1650) * Math.max(0.22, 1 - slope * 0.82);
+        target.lerp(new THREE.Color(0.92, 0.95, 0.98), snowMix);
+      } else if (slope > 0.14 && target.r > target.g * 0.95) {
+        const strata = 0.5 + 0.5 * Math.sin(elevM * 0.032);
+        target.lerp(
+          new THREE.Color(0.68 + strata * 0.14, 0.34 + strata * 0.1, 0.22 + strata * 0.06),
+          Math.min(0.45, slope * 0.7)
+        );
+      }
+    } else if (bodyId === 'mars' && slope > 0.12) {
+      // Exposed dark basalt & ochre sedimentary canyon walls along Valles Marineris escarpments!
+      const strata = 0.5 + 0.5 * Math.sin(elevM * 0.018);
+      target.multiplyScalar(0.82 + strata * 0.26);
     }
     return target;
   }
@@ -597,16 +794,73 @@ type BiomeTexQuad = [
   THREE.CanvasTexture
 ];
 
-function wrapTex(canvas: HTMLCanvasElement): THREE.CanvasTexture {
+interface BiomeTilePair {
+  albedo: THREE.CanvasTexture;
+  normal: THREE.CanvasTexture;
+}
+
+function wrapTex(canvas: HTMLCanvasElement, isColor = true): THREE.CanvasTexture {
   const tex = new THREE.CanvasTexture(canvas);
   tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
   tex.anisotropy = 4;
   return tex;
 }
 
-/** Synthesizes a seamlessly tiling 256×256 procedural terrain biome texture! */
-function makeBiomeTile(
+/**
+ * Generates an exact pixel-matched tangent-space normal map from a seamlessly tiling
+ * scalar height buffer using a 3x3 Sobel filter with periodic wraparound!
+ */
+function buildNormalMapFromHeight(
+  heightBuf: Float32Array,
+  size: number,
+  strength: number
+): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d')!;
+  const img = ctx.createImageData(size, size);
+  const d = img.data;
+  const at = (x: number, y: number) =>
+    heightBuf[((y + size) % size) * size + ((x + size) % size)];
+
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const tl = at(x - 1, y - 1);
+      const t = at(x, y - 1);
+      const tr = at(x + 1, y - 1);
+      const l = at(x - 1, y);
+      const r = at(x + 1, y);
+      const bl = at(x - 1, y + 1);
+      const b = at(x, y + 1);
+      const br = at(x + 1, y + 1);
+
+      const dX = (tr + 2 * r + br - (tl + 2 * l + bl)) * strength;
+      const dY = (bl + 2 * b + br - (tl + 2 * t + tr)) * strength;
+
+      // Canvas y increases downward while OpenGL UV v increases upward (flipY=true), so -dh/dv = +dh/dy!
+      let nx = -dX;
+      let ny = dY;
+      let nz = 1.0;
+      const invLen = 1 / Math.hypot(nx, ny, nz);
+      nx *= invLen;
+      ny *= invLen;
+      nz *= invLen;
+
+      const idx = (y * size + x) * 4;
+      d[idx] = Math.max(0, Math.min(255, Math.round((nx * 0.5 + 0.5) * 255)));
+      d[idx + 1] = Math.max(0, Math.min(255, Math.round((ny * 0.5 + 0.5) * 255)));
+      d[idx + 2] = Math.max(0, Math.min(255, Math.round((nz * 0.5 + 0.5) * 255)));
+      d[idx + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  return wrapTex(c, false);
+}
+
+/** Synthesizes a seamlessly tiling 256×256 procedural terrain biome albedo AND its exact matching normal map! */
+function makeBiomeTilePair(
   kind:
     | 'earth-grass'
     | 'earth-desert'
@@ -620,7 +874,7 @@ function makeBiomeTile(
     | 'moon-highlands'
     | 'moon-bedrock'
     | 'moon-ejecta'
-): THREE.CanvasTexture {
+): BiomeTilePair {
   const size = 256;
   const c = document.createElement('canvas');
   c.width = size;
@@ -628,6 +882,7 @@ function makeBiomeTile(
   const ctx = c.getContext('2d')!;
   const img = ctx.createImageData(size, size);
   const d = img.data;
+  const hBuf = new Float32Array(size * size);
 
   // Periodic smooth tileable pseudo-noise helper using sin/cos harmonics + pixel hash
   const tileNoise = (x: number, y: number, f1: number, f2: number, phase: number): number => {
@@ -641,9 +896,12 @@ function makeBiomeTile(
     );
   };
 
+  let normalStrength = 1.65;
+
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       const idx = (y * size + x) * 4;
+      const pIdx = y * size + x;
       const fine = hash3(x, y, 17);
       const med = hash3(x >> 2, y >> 2, 41);
       const u = (x / size) * Math.PI * 2;
@@ -651,14 +909,17 @@ function makeBiomeTile(
       let r = 180;
       let g = 180;
       let b = 180;
+      let hVal = 0.5;
 
       if (kind === 'earth-grass') {
-        // Lush mottled meadow grass, hedgerow tufts, & rich organic foliage texture
+        // Lush mottled meadow grass, hedgerow tufts, & rich organic foliage texture (ZERO craters!)
         const tuft = tileNoise(x, y, 5, 4, 0.7) * 0.55 + tileNoise(x, y, 11, 13, 2.3) * 0.45;
         const blade = fine * 0.35 + med * 0.65;
         r = 122 + tuft * 54 + blade * 24;
         g = 172 + tuft * 62 + blade * 22;
         b = 104 + tuft * 40 + blade * 18;
+        hVal = tuft * 0.68 + blade * 0.32;
+        normalStrength = 1.25;
       } else if (kind === 'earth-desert') {
         // Sculpted golden sand dunes with wind-rippled crests & quartz sparkle
         const warp = Math.sin(u * 2 + v * 3) * 0.9 + Math.cos(u * 4 - v * 2) * 0.45;
@@ -668,6 +929,8 @@ function makeBiomeTile(
         r = 242 * shade;
         g = 208 * shade;
         b = 152 * shade;
+        hVal = dune * 0.76 + ripple * 0.2 + fine * 0.04;
+        normalStrength = 2.0;
       } else if (kind === 'earth-rock-snow') {
         // Stratified alpine granite cliffs & crisp snow/frost pockets
         const strata = tileNoise(x, y, 3, 9, 1.4);
@@ -678,19 +941,24 @@ function makeBiomeTile(
           r = 228 + fine * 24;
           g = 234 + fine * 20;
           b = 244 + fine * 10;
+          hVal = 0.72 + strata * 0.16 + fine * 0.06;
         } else {
           r = rock * 0.96;
           g = rock * 0.95;
           b = rock * 0.98;
+          hVal = strata * 0.52 + crag * 0.36 + fine * 0.12;
         }
+        normalStrength = 2.35;
       } else if (kind === 'earth-ocean') {
-        // Subtle sunlit ocean wave swells & marine foam crests
+        // Smooth sunlit ocean wave swells & marine foam crests
         const wave1 = 0.5 + 0.5 * Math.sin(u * 7 + v * 5 + Math.cos(u * 3 - v * 4));
         const wave2 = 0.5 + 0.5 * Math.sin(u * 15 - v * 11 + 1.2);
         const wv = wave1 * 0.65 + wave2 * 0.35;
         r = 148 + wv * 52 + fine * 12;
         g = 178 + wv * 52 + fine * 12;
         b = 205 + wv * 42 + fine * 8;
+        hVal = wv;
+        normalStrength = 0.85;
       } else if (kind === 'mars-sand') {
         // Martian wind-sculpted rusty red sand ripples & iron-oxide dunes
         const warp = Math.sin(u * 3 - v * 2) * 0.85;
@@ -700,6 +968,8 @@ function makeBiomeTile(
         r = 238 * s;
         g = 152 * s;
         b = 112 * s;
+        hVal = dune * 0.74 + micro * 0.22 + fine * 0.04;
+        normalStrength = 2.05;
       } else if (kind === 'mars-basalt') {
         // Dark volcanic Martian basalt rock outcrops, fractured boulders & scree
         const nA = tileNoise(x, y, 6, 8, 2.1);
@@ -709,6 +979,8 @@ function makeBiomeTile(
         r = vCol * 1.12;
         g = vCol * 0.86;
         b = vCol * 0.78;
+        hVal = (nB * 0.65 + fine * 0.25) * crack;
+        normalStrength = 2.4;
       } else if (kind === 'mars-crater-dust') {
         // Dusty ochre impact regolith with pebble gravel
         const n = tileNoise(x, y, 8, 6, 4.2);
@@ -716,12 +988,16 @@ function makeBiomeTile(
         r = s * 1.14;
         g = s * 0.94;
         b = s * 0.78;
+        hVal = n * 0.65 + fine * 0.35;
+        normalStrength = 1.9;
       } else if (kind === 'mars-ice') {
         // Polar layered CO2 frost & rosy dust bands
         const band = 0.5 + 0.5 * Math.sin(v * 9 + Math.sin(u * 3) * 0.6);
         r = 224 + band * 26 + (fine - 0.5) * 14;
         g = 216 + band * 28 + (fine - 0.5) * 14;
         b = 218 + band * 28 + (fine - 0.5) * 14;
+        hVal = band * 0.82 + fine * 0.18;
+        normalStrength = 1.1;
       } else if (kind === 'moon-mare') {
         // Dark basaltic lunar mare regolith
         const n = tileNoise(x, y, 5, 6, 1.3);
@@ -729,6 +1005,8 @@ function makeBiomeTile(
         r = vCol * 0.97;
         g = vCol * 0.99;
         b = vCol * 1.03;
+        hVal = n * 0.62 + fine * 0.38;
+        normalStrength = 1.95;
       } else if (kind === 'moon-highlands') {
         // Bright pitted anorthosite lunar highlands
         const n = tileNoise(x, y, 7, 9, 2.8);
@@ -736,6 +1014,8 @@ function makeBiomeTile(
         r = vCol;
         g = vCol;
         b = vCol * 1.02;
+        hVal = n * 0.66 + fine * 0.34;
+        normalStrength = 2.1;
       } else if (kind === 'moon-bedrock') {
         // Angular crater-wall fractured lunar breccia & talus rock
         const n = tileNoise(x, y, 10, 12, 0.9);
@@ -744,6 +1024,8 @@ function makeBiomeTile(
         r = vCol;
         g = vCol;
         b = vCol;
+        hVal = (med * 0.58 + fine * 0.32) * crack;
+        normalStrength = 2.35;
       } else {
         // Powdery bright lunar ejecta dust
         const n = tileNoise(x, y, 4, 5, 3.3);
@@ -751,8 +1033,11 @@ function makeBiomeTile(
         r = vCol;
         g = vCol;
         b = vCol;
+        hVal = n * 0.72 + fine * 0.28;
+        normalStrength = 1.6;
       }
 
+      hBuf[pIdx] = hVal;
       d[idx] = Math.max(0, Math.min(255, Math.round(r)));
       d[idx + 1] = Math.max(0, Math.min(255, Math.round(g)));
       d[idx + 2] = Math.max(0, Math.min(255, Math.round(b)));
@@ -761,7 +1046,21 @@ function makeBiomeTile(
   }
   ctx.putImageData(img, 0, 0);
 
-  // Stamp surface-appropriate fine geometric features (pebbles, rocks, micro-craters, canopy flecks)
+  // Helper to stamp a matching height feature into hBuf with exact periodic tiling
+  const stampHeightCircle = (cx: number, cy: number, rad: number, fn: (u: number) => number) => {
+    const rCeil = Math.ceil(rad);
+    for (let dy = -rCeil; dy <= rCeil; dy++) {
+      for (let dx = -rCeil; dx <= rCeil; dx++) {
+        const dist = Math.hypot(dx, dy);
+        if (dist > rad) continue;
+        const px = ((Math.round(cx) + dx) % size + size) % size;
+        const py = ((Math.round(cy) + dy) % size + size) % size;
+        hBuf[py * size + px] += fn(dist / rad);
+      }
+    }
+  };
+
+  // Stamp surface-appropriate fine geometric features into BOTH albedo AND exact matching hBuf!
   if (
     kind === 'moon-mare' ||
     kind === 'moon-highlands' ||
@@ -773,6 +1072,14 @@ function makeBiomeTile(
       const cx = hash3(i, 1, 13) * size;
       const cy = hash3(i, 2, 23) * size;
       const rad = 3 + hash3(i, 3, 37) * 14;
+      stampHeightCircle(cx, cy, rad, (u) => {
+        if (u < 0.72) {
+          const b = u / 0.72;
+          return (b * b - 1.0) * 0.42;
+        }
+        const rimT = (u - 0.72) / 0.28;
+        return Math.sin(rimT * Math.PI) * 0.16;
+      });
       for (const ox of [-size, 0, size]) {
         for (const oy of [-size, 0, size]) {
           const px = cx + ox;
@@ -797,6 +1104,18 @@ function makeBiomeTile(
       const rw = 4 + hash3(i, 9, 43) * 14;
       const rh = 3 + hash3(i, 11, 53) * 10;
       const dark = i % 2 === 0;
+      const deltaH = dark ? -0.18 : 0.22;
+      const x0 = Math.floor(rx);
+      const y0 = Math.floor(ry);
+      const wi = Math.ceil(rw);
+      const hi = Math.ceil(rh);
+      for (let dy = 0; dy < hi; dy++) {
+        for (let dx = 0; dx < wi; dx++) {
+          const px = ((x0 + dx) % size + size) % size;
+          const py = ((y0 + dy) % size + size) % size;
+          hBuf[py * size + px] += deltaH;
+        }
+      }
       ctx.fillStyle = dark ? 'rgba(32, 28, 28, 0.34)' : 'rgba(225, 222, 218, 0.26)';
       for (const ox of [-size, 0, size]) {
         for (const oy of [-size, 0, size]) {
@@ -810,6 +1129,8 @@ function makeBiomeTile(
       const cx = hash3(i, 3, 11) * size;
       const cy = hash3(i, 6, 17) * size;
       const rad = 4 + hash3(i, 8, 31) * 11;
+      const tuftH = i % 3 === 0 ? 0.22 : 0.14;
+      stampHeightCircle(cx, cy, rad, (u) => (1 - u * u) * tuftH);
       ctx.fillStyle = i % 3 === 0 ? 'rgba(48, 92, 34, 0.24)' : 'rgba(148, 196, 86, 0.2)';
       for (const ox of [-size, 0, size]) {
         for (const oy of [-size, 0, size]) {
@@ -822,7 +1143,10 @@ function makeBiomeTile(
     }
   }
 
-  return wrapTex(c);
+  return {
+    albedo: wrapTex(c, true),
+    normal: buildNormalMapFromHeight(hBuf, size, normalStrength),
+  };
 }
 
 /** Computes normalized 4-channel biome texture blend weights [w0, w1, w2, w3] per vertex! */
@@ -894,56 +1218,12 @@ function computeBiomeWeights(
 // SINGLE CONTINUOUS ADAPTIVE-NOISE 3D TERRAIN SURFACE + SMOOTH SURFACE BOULDERS
 // ============================================================================
 
-function createRegolithDetailTexture(): THREE.CanvasTexture {
-  const size = 512;
-  const c = document.createElement('canvas');
-  c.width = size;
-  c.height = size;
-  const ctx = c.getContext('2d')!;
-  const img = ctx.createImageData(size, size);
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const idx = (y * size + x) * 4;
-      const n1 = hash3(x, y, 13);
-      const n2 = hash3(x >> 2, y >> 2, 37);
-      const n3 = hash3(x >> 4, y >> 4, 71);
-      const v = Math.round(126 + (n1 * 0.35 + n2 * 0.35 + n3 * 0.3) * 116);
-      img.data[idx] = v;
-      img.data[idx + 1] = v;
-      img.data[idx + 2] = v;
-      img.data[idx + 3] = 255;
-    }
-  }
-  ctx.putImageData(img, 0, 0);
-
-  // Stamp seamlessly wrapped procedural micro-craters & regolith pockmarks onto the tiled detail texture!
-  for (let i = 0; i < 65; i++) {
-    const cx = hash3(i, 1, 9) * size;
-    const cy = hash3(i, 2, 17) * size;
-    const rad = 5 + hash3(i, 3, 29) * 26;
-    for (const ox of [-size, 0, size]) {
-      for (const oy of [-size, 0, size]) {
-        const px = cx + ox;
-        const py = cy + oy;
-        if (px + rad < 0 || px - rad > size || py + rad < 0 || py - rad > size) continue;
-        const g = ctx.createRadialGradient(px, py, rad * 0.15, px, py, rad);
-        g.addColorStop(0.0, 'rgba(58, 61, 68, 0.48)');
-        g.addColorStop(0.68, 'rgba(76, 79, 86, 0.32)');
-        g.addColorStop(0.86, 'rgba(232, 236, 242, 0.35)');
-        g.addColorStop(1.0, 'rgba(155, 155, 155, 0.0)');
-        ctx.fillStyle = g;
-        ctx.beginPath();
-        ctx.arc(px, py, rad, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
-  }
-
-  const tex = new THREE.CanvasTexture(c);
+function createNeutralWhiteTexture(): THREE.DataTexture {
+  const data = new Uint8Array([255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]);
+  const tex = new THREE.DataTexture(data, 2, 2);
   tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-  // UVs are authored in fixed body-surface meters (1 tile = 240 m) so texture never stretches with altitude!
-  tex.repeat.set(1, 1);
   tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
   return tex;
 }
 
@@ -959,17 +1239,38 @@ function warpGridCoord(t: number, centerDensity: number): number {
 export class PlanetaryTerrainLOD {
   readonly group = new THREE.Group();
 
-  // ONE single continuous adaptive surface mesh (zero discrete tiers, zero patch seams!)
+  // High-detail adaptive near terrain mesh (112x112 warped grid)
   private readonly segments = 112;
   private terrainMesh: THREE.Mesh;
   private terrainMaterial: THREE.MeshStandardMaterial;
-  private detailTex: THREE.CanvasTexture;
+
+  // Lower-quality Horizon-Reaching Macro Terrain mesh (polar spherical-cap extending to geometric horizon!)
+  private readonly horizonAzSegs = 96;
+  private readonly horizonRadRings = 44;
+  private horizonMesh: THREE.Mesh;
+  private horizonMaterial: THREE.MeshStandardMaterial;
+  private horizonAnchorDir = new THREE.Vector3(1, 0, 0);
+  private lastHorizonBuiltAltM = -1;
+  private lastHorizonRadiusM = 0;
+  private hasHorizonBuiltOnce = false;
+  private horizonHeights: Float32Array;
+  private horizonDirsX: Float32Array;
+  private horizonDirsY: Float32Array;
+  private horizonDirsZ: Float32Array;
+
+  private uvAnchorTex: THREE.DataTexture;
   private biomeTextures: Record<'earth' | 'mars' | 'moon', BiomeTexQuad>;
+  private biomeNormalTextures: Record<'earth' | 'mars' | 'moon', BiomeTexQuad>;
   private biomeUniforms: {
     uBiome0: { value: THREE.Texture };
     uBiome1: { value: THREE.Texture };
     uBiome2: { value: THREE.Texture };
     uBiome3: { value: THREE.Texture };
+    uBiomeNorm0: { value: THREE.Texture };
+    uBiomeNorm1: { value: THREE.Texture };
+    uBiomeNorm2: { value: THREE.Texture };
+    uBiomeNorm3: { value: THREE.Texture };
+    uNormalStrength: { value: number };
     uIsEarthOcean: { value: number };
   };
 
@@ -997,27 +1298,33 @@ export class PlanetaryTerrainLOD {
 
   constructor() {
     ensurePlanetMapsLoaded();
-    this.detailTex = createRegolithDetailTexture();
+    this.uvAnchorTex = createNeutralWhiteTexture();
+
+    const eGrass = makeBiomeTilePair('earth-grass');
+    const eDesert = makeBiomeTilePair('earth-desert');
+    const eRockSnow = makeBiomeTilePair('earth-rock-snow');
+    const eOcean = makeBiomeTilePair('earth-ocean');
+
+    const mSand = makeBiomeTilePair('mars-sand');
+    const mBasalt = makeBiomeTilePair('mars-basalt');
+    const mCrater = makeBiomeTilePair('mars-crater-dust');
+    const mIce = makeBiomeTilePair('mars-ice');
+
+    const lMare = makeBiomeTilePair('moon-mare');
+    const lHigh = makeBiomeTilePair('moon-highlands');
+    const lBedrock = makeBiomeTilePair('moon-bedrock');
+    const lEjecta = makeBiomeTilePair('moon-ejecta');
 
     this.biomeTextures = {
-      earth: [
-        makeBiomeTile('earth-grass'),
-        makeBiomeTile('earth-desert'),
-        makeBiomeTile('earth-rock-snow'),
-        makeBiomeTile('earth-ocean'),
-      ],
-      mars: [
-        makeBiomeTile('mars-sand'),
-        makeBiomeTile('mars-basalt'),
-        makeBiomeTile('mars-crater-dust'),
-        makeBiomeTile('mars-ice'),
-      ],
-      moon: [
-        makeBiomeTile('moon-mare'),
-        makeBiomeTile('moon-highlands'),
-        makeBiomeTile('moon-bedrock'),
-        makeBiomeTile('moon-ejecta'),
-      ],
+      earth: [eGrass.albedo, eDesert.albedo, eRockSnow.albedo, eOcean.albedo],
+      mars: [mSand.albedo, mBasalt.albedo, mCrater.albedo, mIce.albedo],
+      moon: [lMare.albedo, lHigh.albedo, lBedrock.albedo, lEjecta.albedo],
+    };
+
+    this.biomeNormalTextures = {
+      earth: [eGrass.normal, eDesert.normal, eRockSnow.normal, eOcean.normal],
+      mars: [mSand.normal, mBasalt.normal, mCrater.normal, mIce.normal],
+      moon: [lMare.normal, lHigh.normal, lBedrock.normal, lEjecta.normal],
     };
 
     this.biomeUniforms = {
@@ -1025,6 +1332,11 @@ export class PlanetaryTerrainLOD {
       uBiome1: { value: this.biomeTextures.moon[1] },
       uBiome2: { value: this.biomeTextures.moon[2] },
       uBiome3: { value: this.biomeTextures.moon[3] },
+      uBiomeNorm0: { value: this.biomeNormalTextures.moon[0] },
+      uBiomeNorm1: { value: this.biomeNormalTextures.moon[1] },
+      uBiomeNorm2: { value: this.biomeNormalTextures.moon[2] },
+      uBiomeNorm3: { value: this.biomeNormalTextures.moon[3] },
+      uNormalStrength: { value: 0.9 },
       uIsEarthOcean: { value: 0 },
     };
 
@@ -1061,23 +1373,26 @@ export class PlanetaryTerrainLOD {
 
     this.terrainMaterial = new THREE.MeshStandardMaterial({
       vertexColors: true,
-      map: this.detailTex,
-      bumpMap: this.detailTex,
-      bumpScale: 1.6,
+      map: this.uvAnchorTex,
       roughness: 0.92,
       metalness: 0.04,
       transparent: false,
       opacity: 1,
     });
 
-    // Multi-biome dual-scale PBR texture blending while preserving NASA regional colors & full sunlight/shadow!
+    // Multi-biome dual-scale PBR texture + exact pixel-matched tangent-space normal map blending!
     const bUniforms = this.biomeUniforms;
-    this.terrainMaterial.customProgramCacheKey = () => 'planetary-multi-biome-terrain-v1';
+    this.terrainMaterial.customProgramCacheKey = () => 'planetary-multi-biome-terrain-norm-v2';
     this.terrainMaterial.onBeforeCompile = (shader) => {
       shader.uniforms.uBiome0 = bUniforms.uBiome0;
       shader.uniforms.uBiome1 = bUniforms.uBiome1;
       shader.uniforms.uBiome2 = bUniforms.uBiome2;
       shader.uniforms.uBiome3 = bUniforms.uBiome3;
+      shader.uniforms.uBiomeNorm0 = bUniforms.uBiomeNorm0;
+      shader.uniforms.uBiomeNorm1 = bUniforms.uBiomeNorm1;
+      shader.uniforms.uBiomeNorm2 = bUniforms.uBiomeNorm2;
+      shader.uniforms.uBiomeNorm3 = bUniforms.uBiomeNorm3;
+      shader.uniforms.uNormalStrength = bUniforms.uNormalStrength;
       shader.uniforms.uIsEarthOcean = bUniforms.uIsEarthOcean;
 
       shader.vertexShader = shader.vertexShader
@@ -1086,13 +1401,19 @@ export class PlanetaryTerrainLOD {
           `#include <common>
           attribute vec4 aBiomeWeights;
           varying vec4 vBiomeWeights;
-          varying vec2 vBiomeUv;`
+          varying vec2 vBiomeUv;
+          varying vec3 vTerrainEyePos;`
         )
         .replace(
           '#include <uv_vertex>',
           `#include <uv_vertex>
           vBiomeWeights = aBiomeWeights;
           vBiomeUv = uv;`
+        )
+        .replace(
+          '#include <project_vertex>',
+          `#include <project_vertex>
+          vTerrainEyePos = mvPosition.xyz;`
         );
 
       shader.fragmentShader = shader.fragmentShader
@@ -1103,9 +1424,15 @@ export class PlanetaryTerrainLOD {
           uniform sampler2D uBiome1;
           uniform sampler2D uBiome2;
           uniform sampler2D uBiome3;
+          uniform sampler2D uBiomeNorm0;
+          uniform sampler2D uBiomeNorm1;
+          uniform sampler2D uBiomeNorm2;
+          uniform sampler2D uBiomeNorm3;
+          uniform float uNormalStrength;
           uniform float uIsEarthOcean;
           varying vec4 vBiomeWeights;
-          varying vec2 vBiomeUv;`
+          varying vec2 vBiomeUv;
+          varying vec3 vTerrainEyePos;`
         )
         .replace(
           '#include <map_fragment>',
@@ -1127,6 +1454,47 @@ export class PlanetaryTerrainLOD {
           diffuseColor.rgb *= mix(vec3(1.0), detailTone * mix(vec3(1.0), biomeChroma, 0.44), 0.90);`
         )
         .replace(
+          '#include <normal_fragment_maps>',
+          `#include <normal_fragment_maps>
+          {
+            vec2 uvMacroN = vBiomeUv * 0.45;
+            vec2 uvMidN = vBiomeUv * 3.8;
+            vec2 uvMicroN = vBiomeUv * 16.5;
+            vec3 n0 = (texture2D(uBiomeNorm0, uvMacroN).xyz * 2.0 - 1.0) * 0.36
+                    + (texture2D(uBiomeNorm0, uvMidN).xyz * 2.0 - 1.0) * 0.38
+                    + (texture2D(uBiomeNorm0, uvMicroN).xyz * 2.0 - 1.0) * 0.26;
+            vec3 n1 = (texture2D(uBiomeNorm1, uvMacroN).xyz * 2.0 - 1.0) * 0.36
+                    + (texture2D(uBiomeNorm1, uvMidN).xyz * 2.0 - 1.0) * 0.38
+                    + (texture2D(uBiomeNorm1, uvMicroN).xyz * 2.0 - 1.0) * 0.26;
+            vec3 n2 = (texture2D(uBiomeNorm2, uvMacroN).xyz * 2.0 - 1.0) * 0.36
+                    + (texture2D(uBiomeNorm2, uvMidN).xyz * 2.0 - 1.0) * 0.38
+                    + (texture2D(uBiomeNorm2, uvMicroN).xyz * 2.0 - 1.0) * 0.26;
+            vec3 n3 = (texture2D(uBiomeNorm3, uvMacroN).xyz * 2.0 - 1.0) * 0.36
+                    + (texture2D(uBiomeNorm3, uvMidN).xyz * 2.0 - 1.0) * 0.38
+                    + (texture2D(uBiomeNorm3, uvMicroN).xyz * 2.0 - 1.0) * 0.26;
+            vec4 bwN = vBiomeWeights;
+            bwN /= max(0.001, bwN.x + bwN.y + bwN.z + bwN.w);
+            vec3 mapN = n0 * bwN.x + n1 * bwN.y + n2 * bwN.z + n3 * bwN.w;
+            mapN.xy *= uNormalStrength;
+            mapN = normalize(mapN);
+
+            vec3 q0 = dFdx(vTerrainEyePos);
+            vec3 q1 = dFdy(vTerrainEyePos);
+            vec2 st0 = dFdx(vBiomeUv);
+            vec2 st1 = dFdy(vBiomeUv);
+            vec3 N = normalize(normal);
+            vec3 q1perp = cross(q1, N);
+            vec3 q0perp = cross(N, q0);
+            vec3 T = q1perp * st0.x + q0perp * st1.x;
+            vec3 B = q1perp * st0.y + q0perp * st1.y;
+            float det = max(dot(T, T), dot(B, B));
+            if (det > 1e-10) {
+              float invScale = inversesqrt(det);
+              normal = normalize(mat3(T * invScale, B * invScale, N) * mapN);
+            }
+          }`
+        )
+        .replace(
           '#include <roughnessmap_fragment>',
           `#include <roughnessmap_fragment>
           if (uIsEarthOcean > 0.5) {
@@ -1139,6 +1507,47 @@ export class PlanetaryTerrainLOD {
     this.terrainMesh.visible = false;
     this.terrainMesh.frustumCulled = false;
     this.group.add(this.terrainMesh);
+
+    // Lower-quality Horizon-Reaching Macro Terrain (polar annular spherical-cap extending out to the true planetary horizon!)
+    const hAz = this.horizonAzSegs;
+    const hRad = this.horizonRadRings;
+    const hCols = hAz + 1;
+    const hRows = hRad + 1;
+    const hVertCount = hCols * hRows;
+    this.horizonHeights = new Float32Array(hVertCount);
+    this.horizonDirsX = new Float32Array(hVertCount);
+    this.horizonDirsY = new Float32Array(hVertCount);
+    this.horizonDirsZ = new Float32Array(hVertCount);
+
+    const hGeo = new THREE.BufferGeometry();
+    hGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(hVertCount * 3), 3));
+    hGeo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(hVertCount * 3), 3));
+    hGeo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(hVertCount * 3), 3));
+
+    const hIndices: number[] = [];
+    for (let ir = 0; ir < hRad; ir++) {
+      for (let ia = 0; ia < hAz; ia++) {
+        const a = ir * hCols + ia;
+        const b = a + 1;
+        const c = (ir + 1) * hCols + ia;
+        const d = c + 1;
+        // Outward-facing CCW winding on spherical cap: (c - a) x (b - a) = radialOut x tangentCCW = +UP
+        hIndices.push(a, c, b, b, c, d);
+      }
+    }
+    hGeo.setIndex(hIndices);
+
+    this.horizonMaterial = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness: 0.94,
+      metalness: 0.03,
+      transparent: false,
+      opacity: 1,
+    });
+    this.horizonMesh = new THREE.Mesh(hGeo, this.horizonMaterial);
+    this.horizonMesh.visible = false;
+    this.horizonMesh.frustumCulled = false;
+    this.group.add(this.horizonMesh);
 
     // 140 procedural 3D boulders scattered across the close approach zone (fading in smoothly!)
     const rockGeo = new THREE.DodecahedronGeometry(1.0, 1);
@@ -1167,7 +1576,9 @@ export class PlanetaryTerrainLOD {
     if (!this.group.visible || !this.terrainMesh.visible || this.currentNoiseLevel <= 0) {
       return 'ORBITAL GLOBE';
     }
-    return `NOISE ${this.currentNoiseLevel.toFixed(1)} / 5.0`;
+    const demTag = this.activeBodyId && hasRealDemLoaded(this.activeBodyId) ? 'DEM' : 'NOISE';
+    const horKm = Math.round(this.lastHorizonRadiusM / 1000);
+    return `${demTag} ${this.currentNoiseLevel.toFixed(1)} · ${horKm} km HORIZON`;
   }
 
   private rebuildContinuousTerrain(
@@ -1248,11 +1659,16 @@ export class PlanetaryTerrainLOD {
 
         let h = sampleTerrainHeightM(bodyId, nx, ny, nz, effScaleM);
 
-        // Smooth outer horizon skirt blend into the nominal planet sphere (zero hard patch edge!)
+        // Smoothly blend outer high-detail perimeter right into exact macro DEM height of the Horizon Terrain mesh!
         const edgeNorm = Math.max(Math.abs(uOff), Math.abs(vOff)) / Math.max(1, halfExtentM);
-        if (edgeNorm > 0.76) {
-          const edgeT = smoothstep01((edgeNorm - 0.76) / 0.24);
-          h = h * (1 - edgeT) - 22.0 * edgeT;
+        if (edgeNorm > 0.78) {
+          const edgeT = smoothstep01((edgeNorm - 0.78) / 0.22);
+          const hMacro = sampleMacroTerrainHeightM(bodyId, nx, ny, nz);
+          h = h * (1 - edgeT) + hMacro * edgeT;
+        }
+        // Vertical skirt drop ONLY on the outermost 1-vertex ring so near mesh plunges cleanly beneath horizonMesh (zero sky seam!)
+        if (ix === 0 || ix === segs || iz === 0 || iz === segs) {
+          h -= Math.max(140, halfExtentM * 0.014);
         }
 
         this.heights[idx] = h;
@@ -1335,6 +1751,156 @@ export class PlanetaryTerrainLOD {
     this.lastBuiltAltM = clampedAlt;
     this.lastBuiltHalfExtentM = halfExtentM;
     this.hasBuiltOnce = true;
+  }
+
+  /**
+   * Rebuilds the lower-quality Horizon-Reaching Macro Terrain mesh extending seamlessly from the
+   * outer edge of the near high-detail terrain all the way out to the curved planetary horizon!
+   * Uses exact spherical geodesic projection so massive features (like Valles Marineris or Grand Canyon)
+   * remain true-scale and undistorted across 300–1,200+ km!
+   */
+  private rebuildHorizonTerrain(
+    bodyId: BodyId,
+    radiusM: number,
+    anchorDir: THREE.Vector3,
+    altM: number,
+    nearHalfExtentM: number,
+    horizonRadiusM: number
+  ): void {
+    const hAz = this.horizonAzSegs;
+    const hRad = this.horizonRadRings;
+    const cols = hAz + 1;
+
+    const posArr = (this.horizonMesh.geometry.getAttribute('position') as THREE.BufferAttribute)
+      .array as Float32Array;
+    const colArr = (this.horizonMesh.geometry.getAttribute('color') as THREE.BufferAttribute)
+      .array as Float32Array;
+
+    const refUp =
+      Math.abs(anchorDir.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
+    const tanU = new THREE.Vector3().crossVectors(refUp, anchorDir).normalize();
+    const tanV = new THREE.Vector3().crossVectors(anchorDir, tanU).normalize();
+    const anchorBase = anchorDir.clone().multiplyScalar(radiusM);
+    const tmpCol = new THREE.Color();
+
+    // Subtle planet-authentic atmospheric aerial perspective haze across 100–900 km horizon vistas!
+    const hasAtmo = bodyId === 'earth' || bodyId === 'mars';
+    const hazeColor =
+      bodyId === 'earth'
+        ? new THREE.Color(0x6da6e6)
+        : bodyId === 'mars'
+        ? new THREE.Color(0xc97b52)
+        : new THREE.Color(0x000000);
+    const hazeScaleDistM = bodyId === 'earth' ? 620_000 : 780_000;
+
+    // Inner radius starts strictly inside ALL 4 sides of the square near mesh (0.56 * nearHalfExtentM) so zero sky seam can EVER appear!
+    const rInner = Math.max(1_800, nearHalfExtentM * 0.56);
+    const rOuter = Math.max(rInner * 2.4, horizonRadiusM);
+    const ringDists = new Float32Array(hRad + 1);
+    for (let ir = 0; ir <= hRad; ir++) {
+      const t = ir / hRad;
+      // Smooth non-linear ring growth: finer spacing across 10–150 km canyon vistas, wider out toward 600+ km horizon!
+      ringDists[ir] = rInner + (rOuter - rInner) * (0.12 * t + 0.88 * Math.pow(t, 2.35));
+    }
+
+    const cosPhi = new Float32Array(cols);
+    const sinPhi = new Float32Array(cols);
+    for (let ia = 0; ia <= hAz; ia++) {
+      const phi = (ia / hAz) * Math.PI * 2;
+      cosPhi[ia] = Math.cos(phi);
+      sinPhi[ia] = Math.sin(phi);
+    }
+
+    // 1. Sample true spherical geodesic macro DEM heights
+    for (let ir = 0; ir <= hRad; ir++) {
+      const distM = ringDists[ir];
+      const psi = distM / radiusM;
+      const cPsi = Math.cos(psi);
+      const sPsi = Math.sin(psi);
+      const tRing = ir / hRad;
+
+      // Gently depress ONLY deep inside the overlap zone (r < 0.94*nearHalfExtentM) so terrainMesh wins depth cleanly while seam at 1.0 is 0 m offset!
+      const overlapT =
+        distM < nearHalfExtentM * 0.94
+          ? smoothstep01((nearHalfExtentM * 0.94 - distM) / Math.max(1, nearHalfExtentM * 0.24))
+          : 0;
+      const apronDrop = overlapT * Math.max(18, nearHalfExtentM * 0.0018);
+
+      // Smoothly tuck the final horizon rim into the orbital planet sphere
+      const outerT = tRing > 0.88 ? smoothstep01((tRing - 0.88) / 0.12) : 0;
+
+      for (let ia = 0; ia <= hAz; ia++) {
+        const idx = ir * cols + ia;
+        const tx = cosPhi[ia] * tanU.x + sinPhi[ia] * tanV.x;
+        const ty = cosPhi[ia] * tanU.y + sinPhi[ia] * tanV.y;
+        const tz = cosPhi[ia] * tanU.z + sinPhi[ia] * tanV.z;
+
+        const nx = anchorDir.x * cPsi + tx * sPsi;
+        const ny = anchorDir.y * cPsi + ty * sPsi;
+        const nz = anchorDir.z * cPsi + tz * sPsi;
+
+        this.horizonDirsX[idx] = nx;
+        this.horizonDirsY[idx] = ny;
+        this.horizonDirsZ[idx] = nz;
+
+        let h = sampleMacroTerrainHeightM(bodyId, nx, ny, nz) - apronDrop;
+        if (outerT > 0) {
+          h = h * (1 - outerT) - 220 * outerT;
+        }
+        this.horizonHeights[idx] = h;
+      }
+    }
+
+    // 2. Write curved-planet vertices & NASA-map-matched relief + atmospheric aerial perspective colors!
+    for (let ir = 0; ir <= hRad; ir++) {
+      const distM = ringDists[ir];
+      const drSpan = Math.max(
+        50,
+        ringDists[Math.min(hRad, ir + 1)] - ringDists[Math.max(0, ir - 1)]
+      );
+      const daSpan = Math.max(50, (2 * Math.PI * distM * 2) / hAz);
+      const aerialMix = hasAtmo
+        ? Math.min(0.42, (1 - Math.exp(-distM / hazeScaleDistM)) * 0.52)
+        : 0;
+
+      for (let ia = 0; ia <= hAz; ia++) {
+        const idx = ir * cols + ia;
+        const h = this.horizonHeights[idx];
+        const nx = this.horizonDirsX[idx];
+        const ny = this.horizonDirsY[idx];
+        const nz = this.horizonDirsZ[idx];
+        const rFinal = radiusM + h;
+
+        posArr[idx * 3] = nx * rFinal - anchorBase.x;
+        posArr[idx * 3 + 1] = ny * rFinal - anchorBase.y;
+        posArr[idx * 3 + 2] = nz * rFinal - anchorBase.z;
+
+        const iaL = ia === 0 ? hAz - 1 : ia - 1;
+        const iaR = ia === hAz ? 1 : ia + 1;
+        const hL = this.horizonHeights[ir * cols + iaL];
+        const hR = this.horizonHeights[ir * cols + iaR];
+        const hIn = this.horizonHeights[Math.max(0, ir - 1) * cols + ia];
+        const hOut = this.horizonHeights[Math.min(hRad, ir + 1) * cols + ia];
+        const slope = Math.hypot((hR - hL) / daSpan, (hOut - hIn) / drSpan);
+
+        sampleTerrainVertexColor(bodyId, nx, ny, nz, h, slope, 0, tmpCol);
+        if (aerialMix > 0.005) {
+          tmpCol.lerp(hazeColor, aerialMix);
+        }
+        colArr[idx * 3] = tmpCol.r;
+        colArr[idx * 3 + 1] = tmpCol.g;
+        colArr[idx * 3 + 2] = tmpCol.b;
+      }
+    }
+
+    (this.horizonMesh.geometry.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
+    (this.horizonMesh.geometry.getAttribute('color') as THREE.BufferAttribute).needsUpdate = true;
+    this.horizonMesh.geometry.computeVertexNormals();
+
+    this.horizonAnchorDir.copy(anchorDir);
+    this.lastHorizonBuiltAltM = Math.max(0, altM);
+    this.lastHorizonRadiusM = rOuter;
+    this.hasHorizonBuiltOnce = true;
   }
 
   private rebuildBoulders(
@@ -1428,11 +1994,12 @@ export class PlanetaryTerrainLOD {
     const body = CELESTIAL_BODIES[bodyId];
     const rMag = Math.hypot(shipPosRelBody.x, shipPosRelBody.y, shipPosRelBody.z);
     const altM = rMag - body.radiusM;
-    const maxTerrainAltM = 140_000;
+    const maxTerrainAltM = 240_000;
 
     if (mapView || !bodyHasSolidTerrain(bodyId) || altM > maxTerrainAltM) {
       this.group.visible = false;
       this.terrainMesh.visible = false;
+      this.horizonMesh.visible = false;
       this.boulderMesh.visible = false;
       this.currentNoiseLevel = 0;
       return;
@@ -1440,38 +2007,7 @@ export class PlanetaryTerrainLOD {
 
     this.group.visible = true;
     this.terrainMesh.visible = true;
-
-    const clampedAlt = Math.max(0, altM);
-    // Smoothly scale horizon extent & center vertex density with altitude (no discrete LOD jumps!)
-    const halfExtentM = Math.min(88_000, Math.max(6_500, 5_600 + Math.sqrt(clampedAlt) * 260));
-    const altLog = Math.max(0, Math.min(1, Math.log10(Math.max(15, clampedAlt) / 15) / 3.85));
-    const centerDensity = 0.018 + altLog * 0.305;
-    const centerCellM = ((halfExtentM * 2) / this.segments) * centerDensity;
-
-    // Live continuous noise octave readout at spacecraft nadir (smoothly ramps 1.0 -> 5.0!)
-    const nadirEffScaleM = Math.max(centerCellM * 1.15, clampedAlt * 0.0042);
-    const [w1, w2, w3, w4, w5] = computeContinuousNoiseWeights(nadirEffScaleM);
-    this.currentNoiseLevel = w1 + w2 + w3 + w4 + w5;
-
-    // Smoothly increase micro-bump strength as you approach the surface
-    const proximity01 = 1 - altLog;
-    this.terrainMaterial.bumpScale = 0.15 + proximity01 * proximity01 * 1.85;
-
-    // Smooth opacity dissolve only at the top orbital transition (72 km -> 110 km); opaque solid below!
-    if (clampedAlt > 72_000) {
-      const fade = Math.max(0, 1 - (clampedAlt - 72_000) / (maxTerrainAltM - 72_000));
-      if (!this.terrainMaterial.transparent) {
-        this.terrainMaterial.transparent = true;
-        this.terrainMaterial.needsUpdate = true;
-      }
-      this.terrainMaterial.opacity = fade;
-    } else {
-      if (this.terrainMaterial.transparent) {
-        this.terrainMaterial.transparent = false;
-        this.terrainMaterial.opacity = 1;
-        this.terrainMaterial.needsUpdate = true;
-      }
-    }
+    this.horizonMesh.visible = true;
 
     const ux = shipPosRelBody.x / Math.max(1, rMag);
     const uy = shipPosRelBody.y / Math.max(1, rMag);
@@ -1479,8 +2015,63 @@ export class PlanetaryTerrainLOD {
     const [fx, fy, fz] = worldDirToBodyFixed(ux, uy, uz, planetRotY);
     const curFixedDir = new THREE.Vector3(fx, fy, fz).normalize();
 
+    // True height above local real DEM terrain (keeps near detail razor-sharp even on +3.6 km canyon rims or -3.8 km canyon floors!)
+    const localGroundM = sampleMacroTerrainHeightM(bodyId, curFixedDir.x, curFixedDir.y, curFixedDir.z);
+    const clampedAlt = Math.max(0, altM - localGroundM);
+
+    // Smoothly scale high-detail near extent & center vertex density with AGL altitude
+    const halfExtentM = Math.min(82_000, Math.max(8_000, 6_400 + Math.sqrt(clampedAlt) * 245));
+    const altLog = Math.max(0, Math.min(1, Math.log10(Math.max(15, clampedAlt) / 15) / 3.85));
+    const centerDensity = 0.018 + altLog * 0.305;
+    const centerCellM = ((halfExtentM * 2) / this.segments) * centerDensity;
+
+    // Exact geometric planetary horizon distance at current altitude (plus distant mountain rim horizon reach!)
+    const hHorizonRef = Math.max(2_400, clampedAlt + Math.max(0, localGroundM) + 1_800);
+    const dShipHorizon = Math.sqrt(2 * body.radiusM * hHorizonRef + hHorizonRef * hHorizonRef);
+    const dPeakHorizon = Math.sqrt(2 * body.radiusM * 14_000);
+    const horizonRadiusM = Math.max(
+      halfExtentM * 2.2,
+      Math.min(body.radiusM * 0.42, dShipHorizon + dPeakHorizon)
+    );
+
+    // Live continuous noise octave readout at spacecraft nadir (smoothly ramps 1.0 -> 5.0!)
+    const nadirEffScaleM = Math.max(centerCellM * 1.15, clampedAlt * 0.0042);
+    const [w1, w2, w3, w4, w5] = computeContinuousNoiseWeights(nadirEffScaleM);
+    this.currentNoiseLevel = w1 + w2 + w3 + w4 + w5;
+
+    // Smoothly increase matched biome normal-map relief strength as you descend closer to the surface
+    const proximity01 = 1 - altLog;
+    this.biomeUniforms.uNormalStrength.value = 0.18 + proximity01 * proximity01 * 1.12;
+
+    // Smooth opacity dissolve only at the top orbital transition (145 km -> 240 km); opaque solid below!
+    if (altM > 145_000) {
+      const fade = Math.max(0, 1 - (altM - 145_000) / (maxTerrainAltM - 145_000));
+      if (!this.terrainMaterial.transparent) {
+        this.terrainMaterial.transparent = true;
+        this.terrainMaterial.needsUpdate = true;
+      }
+      this.terrainMaterial.opacity = fade;
+      if (!this.horizonMaterial.transparent) {
+        this.horizonMaterial.transparent = true;
+        this.horizonMaterial.needsUpdate = true;
+      }
+      this.horizonMaterial.opacity = fade;
+    } else {
+      if (this.terrainMaterial.transparent) {
+        this.terrainMaterial.transparent = false;
+        this.terrainMaterial.opacity = 1;
+        this.terrainMaterial.needsUpdate = true;
+      }
+      if (this.horizonMaterial.transparent) {
+        this.horizonMaterial.transparent = false;
+        this.horizonMaterial.opacity = 1;
+        this.horizonMaterial.needsUpdate = true;
+      }
+    }
+
     const forceRebuild =
       !this.hasBuiltOnce ||
+      !this.hasHorizonBuiltOnce ||
       this.activeBodyId !== bodyId ||
       this.lastMapVersion !== planetMapsVersion;
 
@@ -1490,30 +2081,36 @@ export class PlanetaryTerrainLOD {
       this.lastBoulderKey = '';
       if (bodyId === 'earth' || bodyId === 'mars' || bodyId === 'moon') {
         const quad = this.biomeTextures[bodyId];
+        const normQuad = this.biomeNormalTextures[bodyId];
         this.biomeUniforms.uBiome0.value = quad[0];
         this.biomeUniforms.uBiome1.value = quad[1];
         this.biomeUniforms.uBiome2.value = quad[2];
         this.biomeUniforms.uBiome3.value = quad[3];
+        this.biomeUniforms.uBiomeNorm0.value = normQuad[0];
+        this.biomeUniforms.uBiomeNorm1.value = normQuad[1];
+        this.biomeUniforms.uBiomeNorm2.value = normQuad[2];
+        this.biomeUniforms.uBiomeNorm3.value = normQuad[3];
         this.biomeUniforms.uIsEarthOcean.value = bodyId === 'earth' ? 1 : 0;
       }
     }
 
-    // Check smooth horizontal drift OR smooth altitude/extent change to trigger continuous morph update
+    // 1. Rebuild high-detail near terrain when moving or changing altitude
     const surfaceDriftM = curFixedDir.angleTo(this.anchorPlanetDir) * body.radiusM;
-    const driftThresholdM = Math.max(16, centerCellM * 2.2);
+    const driftThresholdM = Math.max(18, centerCellM * 2.2);
     const altDelta = Math.abs(clampedAlt - this.lastBuiltAltM);
-    const altThresholdM = Math.max(18, this.lastBuiltAltM * 0.085);
+    const altThresholdM = Math.max(20, this.lastBuiltAltM * 0.085);
     const extentDeltaRatio =
       this.lastBuiltHalfExtentM > 0
         ? Math.abs(halfExtentM - this.lastBuiltHalfExtentM) / this.lastBuiltHalfExtentM
         : 1;
 
-    if (
+    const nearNeedsRebuild =
       forceRebuild ||
       surfaceDriftM > driftThresholdM ||
       altDelta > altThresholdM ||
-      extentDeltaRatio > 0.06
-    ) {
+      extentDeltaRatio > 0.06;
+
+    if (nearNeedsRebuild) {
       this.rebuildContinuousTerrain(
         bodyId,
         body.radiusM,
@@ -1524,7 +2121,31 @@ export class PlanetaryTerrainLOD {
       );
     }
 
-    // Transform single continuous terrain mesh from body-fixed into floating-origin world meters
+    // 2. Rebuild lower-quality Horizon Macro Terrain whenever near extent shifts or ship drifts meaningfully!
+    const horDriftM = curFixedDir.angleTo(this.horizonAnchorDir) * body.radiusM;
+    const horDriftThreshM = Math.max(850, halfExtentM * 0.08);
+    const horRadiusDeltaRatio =
+      this.lastHorizonRadiusM > 0
+        ? Math.abs(horizonRadiusM - this.lastHorizonRadiusM) / this.lastHorizonRadiusM
+        : 1;
+    if (
+      forceRebuild ||
+      horDriftM > horDriftThreshM ||
+      horRadiusDeltaRatio > 0.06 ||
+      extentDeltaRatio > 0.06 ||
+      Math.abs(clampedAlt - this.lastHorizonBuiltAltM) > Math.max(400, this.lastHorizonBuiltAltM * 0.14)
+    ) {
+      this.rebuildHorizonTerrain(
+        bodyId,
+        body.radiusM,
+        curFixedDir,
+        clampedAlt,
+        halfExtentM,
+        horizonRadiusM
+      );
+    }
+
+    // Transform both continuous near terrain & horizon macro terrain into floating-origin world meters
     const cosR = Math.cos(planetRotY);
     const sinR = Math.sin(planetRotY);
 
@@ -1541,6 +2162,20 @@ export class PlanetaryTerrainLOD {
       azWorld - shipPosRelBody.z
     );
     this.terrainMesh.rotation.set(0, planetRotY, 0);
+
+    const hxFixed = this.horizonAnchorDir.x * body.radiusM;
+    const hyFixed = this.horizonAnchorDir.y * body.radiusM;
+    const hzFixed = this.horizonAnchorDir.z * body.radiusM;
+    const hxWorld = hxFixed * cosR + hzFixed * sinR;
+    const hyWorld = hyFixed;
+    const hzWorld = -hxFixed * sinR + hzFixed * cosR;
+
+    this.horizonMesh.position.set(
+      hxWorld - shipPosRelBody.x,
+      hyWorld - shipPosRelBody.y,
+      hzWorld - shipPosRelBody.z
+    );
+    this.horizonMesh.rotation.set(0, planetRotY, 0);
 
     // Scatter deterministic 3D boulders smoothly within 3.8 km altitude!
     if (clampedAlt < 3_800) {

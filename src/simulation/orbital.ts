@@ -855,11 +855,27 @@ function makeEllipticalAtNu(
   };
 }
 
+/** Converts geographic (latDeg, lonDeg) into world-space unit normal at current body rotation rotY */
+export function latLonToWorldDir(latDeg: number, lonDeg: number, rotY: number): Vec3D {
+  const lat = (latDeg * Math.PI) / 180;
+  const phi = ((lonDeg + 180) * Math.PI) / 180;
+  const cosLat = Math.cos(lat);
+  const bx = -Math.cos(phi) * cosLat;
+  const by = Math.sin(lat);
+  const bz = Math.sin(phi) * cosLat;
+  const c = Math.cos(rotY);
+  const s = Math.sin(rotY);
+  return vNorm({
+    x: bx * c + bz * s,
+    y: by,
+    z: -bx * s + bz * c,
+  });
+}
+
 export function makeOrbitPreset(
   preset: OrbitPresetId,
   tSec: number
 ): { bodyId: BodyId; pos: Vec3D; vel: Vec3D } {
-  void tSec;
   if (preset === 'leo') {
     const b = CELESTIAL_BODIES.earth;
     const r = b.radiusM + 450_000;
@@ -872,16 +888,16 @@ export function makeOrbitPreset(
     return makeEllipticalAtNu('earth', 74_000, 6_800_000, -0.145, 0.14);
   }
   if (preset === 'earth-descent') {
-    // Sunlit Earth continental atmospheric descent (~3.2 km AGL over grassland/desert/mountains):
-    // Ideal for testing radial parachutes, sea-level Mach-diamond particle plumes & Earth biomes!
+    // Sunlit Grand Canyon / Colorado Plateau descent (~36.06°N, -112.12°W, 4.9 km ASL = ~2.7 km above rims, 4.1 km above Colorado River!)
+    // Showcases real NOAA ETOPO2 + Grand Canyon gorge & 600+ km horizon-reaching macro terrain!
     const b = CELESTIAL_BODIES.earth;
-    const dir = vNorm({ x: -0.28, y: 0.56, z: 0.78 });
-    const r = b.radiusM + 3_500;
+    const dir = latLonToWorldDir(36.06, -112.12, b.rotationRadS * tSec);
+    const r = b.radiusM + 4_900;
     const pos = vScale(dir, r);
     const omega = b.rotationRadS;
     const vSurf: Vec3D = { x: omega * pos.z, y: 0, z: -omega * pos.x };
     const tan = vNorm(vCross({ x: 0, y: 1, z: 0 }, dir));
-    const vel = vAdd(vSurf, vAdd(vScale(dir, -165), vScale(tan, 85)));
+    const vel = vAdd(vSurf, vAdd(vScale(dir, -145), vScale(tan, 85)));
     return { bodyId: 'earth', pos, vel };
   }
   if (preset === 'geo') {
@@ -909,12 +925,12 @@ export function makeOrbitPreset(
     };
   }
   if (preset === 'lunar-landing') {
-    // Sunlit powered landing approach ~1.4 km above dramatic procedural 3D lunar craters & boulders!
+    // Sunlit powered landing approach ~2.2 km above dramatic real NASA LOLA craters & Mare Orientale rims!
     const b = CELESTIAL_BODIES.moon;
-    const dir = vNorm({ x: -0.78, y: 0.32, z: 0.54 });
-    const r = b.radiusM + 1_450;
+    const dir = latLonToWorldDir(-18.5, -96.5, b.rotationRadS * tSec);
+    const r = b.radiusM + 2_600;
     const pos = vScale(dir, r);
-    // Gentle ~30 m/s descent + ~16 m/s lateral velocity over sunlit lunar highlands
+    // Gentle ~28 m/s descent + ~15 m/s lateral velocity over sunlit lunar craters
     const ref = { x: 0, y: 1, z: 0 };
     const tan = vNorm(vCross(ref, dir));
     const vel = vAdd(vScale(dir, -28), vScale(tan, 15));
@@ -932,22 +948,26 @@ export function makeOrbitPreset(
     return makeEllipticalAtNu('mars', 42_000, 24_000_000, -0.17, 0.12);
   }
   if (preset === 'mars-descent') {
-    // Sunlit Martian atmospheric descent (~3.0 km AGL over red sand dunes & dark basalt rock):
+    // Sunlit golden-hour descent directly over colossal Valles Marineris (Coprates Chasma, -13.8°S, -60.5°W)!
+    // Rim plateau sits at +3.7 km ASL while canyon floor drops to -3.8 km ASL (7.5 km true MOLA canyon walls!)
     const b = CELESTIAL_BODIES.mars;
-    const dir = vNorm({ x: -0.62, y: 0.22, z: 0.75 });
-    const r = b.radiusM + 3_200;
+    const dir = latLonToWorldDir(-13.8, -60.5, b.rotationRadS * tSec);
+    const r = b.radiusM + 6_200;
     const pos = vScale(dir, r);
     const omega = b.rotationRadS;
     const vSurf: Vec3D = { x: omega * pos.z, y: 0, z: -omega * pos.x };
     const tan = vNorm(vCross({ x: 0, y: 1, z: 0 }, dir));
-    const vel = vAdd(vSurf, vAdd(vScale(dir, -145), vScale(tan, 75)));
+    const vel = vAdd(vSurf, vAdd(vScale(dir, -135), vScale(tan, 80)));
     return { bodyId: 'mars', pos, vel };
   }
   if (preset === 'jupiter') {
+    // Dramatic sunlit 3/4 orbit ~175,000 km above Jupiter's turbulent banded cloud decks & limb haze!
     const b = CELESTIAL_BODIES.jupiter;
-    const r = b.radiusM + 480_000_000;
+    const r = b.radiusM + 175_000_000;
     const v = Math.sqrt(b.mu / r);
-    return { bodyId: 'jupiter', pos: { x: r, y: 0, z: 0 }, vel: { x: 0, y: 0, z: -v } };
+    const pDir = vNorm({ x: 0.72, y: 0.14, z: 0.68 });
+    const vDir = vNorm(vCross({ x: 0, y: 1, z: 0 }, pDir));
+    return { bodyId: 'jupiter', pos: vScale(pDir, r), vel: vScale(vDir, -v) };
   }
   // Deep Space heliocentric transfer orbit at 1.2 AU
   const sun = CELESTIAL_BODIES.sun;

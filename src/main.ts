@@ -123,7 +123,7 @@ class HeliosApp {
   private tutorial!: TutorialController;
   private preTutorialBlueprint: SpacecraftBlueprint | null = null;
   private planetLabelEls = new Map<
-    BodyId,
+    BodyId | 'ship',
     { wrap: HTMLElement; dot: HTMLElement; nameEl: HTMLElement; distEl: HTMLElement }
   >();
 
@@ -809,6 +809,9 @@ class HeliosApp {
           pills.push(`<span class="spec-pill">${fmtThrust(def.engine.thrustKN)}</span>`);
         }
         pills.push(`<span class="spec-pill">${PROPELLANT_INFO[def.engine.propellant].formula}</span>`);
+        if (def.engine.gimbalDeg && def.engine.gimbalDeg > 0) {
+          pills.push(`<span class="spec-pill good">±${def.engine.gimbalDeg}° Gimbal</span>`);
+        }
         if (def.engine.activePowerKW >= 50) {
           pills.push(`<span class="spec-pill warn">⚡ ${fmtPower(def.engine.activePowerKW)}</span>`);
         }
@@ -1789,14 +1792,46 @@ class HeliosApp {
     aeroBtn.classList.toggle('active', t.aeroOverlayEnabled);
     aeroBtn.textContent = t.aeroOverlayEnabled ? 'Aero Forces: ON (/)' : 'Aero Forces (/)';
 
+    const solarDeployBtn = document.getElementById('btn-flt-solar-deploy') as HTMLButtonElement;
+    solarDeployBtn.classList.toggle('hidden', !t.hasSolarPanels);
+    solarDeployBtn.disabled = inputsLocked;
+    if (t.hasSolarPanels) {
+      solarDeployBtn.classList.toggle('active', t.solarPanelsDeployed);
+      const pct = Math.round(t.solarDeployFrac * 100);
+      solarDeployBtn.textContent = t.solarPanelsDeployed
+        ? pct < 98
+          ? `Solar: Deploying (${pct}%)`
+          : 'Solar: Deployed'
+        : pct > 2
+        ? `Solar: Retracting (${pct}%)`
+        : 'Solar: Retracted';
+    }
+
     const featherBtn = document.getElementById('btn-flt-solar-feather') as HTMLButtonElement;
     featherBtn.classList.toggle('hidden', !t.hasSolarPanels);
-    featherBtn.disabled = inputsLocked;
+    featherBtn.disabled = inputsLocked || !t.solarPanelsDeployed;
     if (t.hasSolarPanels) {
-      featherBtn.classList.toggle('active', t.solarFeatherMode);
-      featherBtn.textContent = t.solarFeatherMode
+      featherBtn.classList.toggle('active', t.solarPanelsDeployed && t.solarFeatherMode);
+      featherBtn.textContent = !t.solarPanelsDeployed
+        ? 'Solar: Stowed in Pod'
+        : t.solarFeatherMode
         ? `Solar: Feathered (${Math.round(t.solarWindAngleDeg)}°)`
         : `Solar: Sun-Track (${Math.round(t.solarWindAngleDeg)}°)`;
+    }
+
+    const radDeployBtn = document.getElementById('btn-flt-rad-deploy') as HTMLButtonElement;
+    radDeployBtn.classList.toggle('hidden', !t.hasRadiators);
+    radDeployBtn.disabled = inputsLocked;
+    if (t.hasRadiators) {
+      radDeployBtn.classList.toggle('active', t.radiatorsDeployed);
+      const rPct = Math.round(t.radiatorDeployFrac * 100);
+      radDeployBtn.textContent = t.radiatorsDeployed
+        ? rPct < 98
+          ? `Radiators: Deploying (${rPct}%)`
+          : 'Radiators: Deployed'
+        : rPct > 2
+        ? `Radiators: Retracting (${rPct}%)`
+        : 'Radiators: Retracted';
     }
   }
 
@@ -2096,12 +2131,76 @@ class HeliosApp {
       });
     });
 
+    // Separate Scenario Menu & Custom Planet/Lat/Lon/Altitude Surface Drop Modal
+    const scenarioOverlay = document.getElementById('scenario-overlay')!;
+    const openScenarioMenu = () => scenarioOverlay.classList.remove('hidden');
+    const closeScenarioMenu = () => scenarioOverlay.classList.add('hidden');
+
+    document.getElementById('btn-flt-scenarios')!.addEventListener('click', openScenarioMenu);
+    document.getElementById('btn-close-scenarios')!.addEventListener('click', closeScenarioMenu);
+    scenarioOverlay.addEventListener('click', (e) => {
+      if (e.target === scenarioOverlay) closeScenarioMenu();
+    });
+
     document.querySelectorAll('.orbit-preset-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         const preset = (btn as HTMLElement).dataset.orbit as OrbitPresetId;
         this.flightScene.insertOrbit(preset);
+        closeScenarioMenu();
         this.toast(`Inserted spacecraft into ${btn.textContent}`);
       });
+    });
+
+    const dropPlanetSel = document.getElementById('drop-planet-select') as HTMLSelectElement;
+    const dropLatInput = document.getElementById('drop-lat-input') as HTMLInputElement;
+    const dropLonInput = document.getElementById('drop-lon-input') as HTMLInputElement;
+    const dropAltInput = document.getElementById('drop-alt-input') as HTMLInputElement;
+    const dropDaylightChk = document.getElementById('drop-ensure-daylight') as HTMLInputElement;
+
+    document.querySelectorAll('.drop-landmark-chip').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        const el = chip as HTMLElement;
+        if (el.dataset.planet) dropPlanetSel.value = el.dataset.planet;
+        if (el.dataset.lat) dropLatInput.value = el.dataset.lat;
+        if (el.dataset.lon) dropLonInput.value = el.dataset.lon;
+        if (el.dataset.alt) dropAltInput.value = el.dataset.alt;
+      });
+    });
+
+    document.getElementById('btn-drop-craft')!.addEventListener('click', () => {
+      const planetId = dropPlanetSel.value as BodyId;
+      const lat = Number.parseFloat(dropLatInput.value);
+      const lon = Number.parseFloat(dropLonInput.value);
+      const alt = Number.parseFloat(dropAltInput.value);
+      if (!Number.isFinite(lat) || lat < -90 || lat > 90) {
+        this.toast('Enter a valid Latitude between -90° and +90°');
+        dropLatInput.focus();
+        return;
+      }
+      if (!Number.isFinite(lon) || lon < -180 || lon > 180) {
+        this.toast('Enter a valid Longitude between -180° and +180°');
+        dropLonInput.focus();
+        return;
+      }
+      if (!Number.isFinite(alt) || alt < 0) {
+        this.toast('Enter a valid Altitude in meters (>= 0)');
+        dropAltInput.focus();
+        return;
+      }
+      const res = this.flightScene.dropAtCoordinates(
+        planetId,
+        lat,
+        lon,
+        alt,
+        dropDaylightChk.checked
+      );
+      closeScenarioMenu();
+      const altLabel = res.actualAltAglM >= 1000
+        ? `${(res.actualAltAglM / 1000).toFixed(2)} km`
+        : `${Math.round(res.actualAltAglM)} m`;
+      const latStr = `${Math.abs(lat).toFixed(2)}°${lat >= 0 ? 'N' : 'S'}`;
+      const lonStr = `${Math.abs(lon).toFixed(2)}°${lon >= 0 ? 'E' : 'W'}`;
+      this.toast(`Dropped over ${planetId.toUpperCase()} (${latStr}, ${lonStr}) at ${altLabel} AGL`);
     });
 
     document.getElementById('btn-imp-retry')!.addEventListener('click', () => {
@@ -2197,12 +2296,30 @@ class HeliosApp {
       this.toast(deployed ? 'Landing legs deploying…' : 'Landing legs stowing…');
     });
 
+    document.getElementById('btn-flt-solar-deploy')!.addEventListener('click', () => {
+      const deployed = this.flightScene.toggleSolarPanelsDeploy();
+      this.toast(
+        deployed
+          ? 'Deploying photovoltaic solar wings…'
+          : 'Retracting solar wings into armored canisters…'
+      );
+    });
+
     document.getElementById('btn-flt-solar-feather')!.addEventListener('click', () => {
       const feathered = this.flightScene.toggleSolarFeatherMode();
       this.toast(
         feathered
           ? 'Solar panels feathered edge-on for aerobraking!'
           : 'Solar panels returned to Sun-tracking mode.'
+      );
+    });
+
+    document.getElementById('btn-flt-rad-deploy')!.addEventListener('click', () => {
+      const deployed = this.flightScene.toggleRadiatorsDeploy();
+      this.toast(
+        deployed
+          ? 'Deploying thermal radiator wings…'
+          : 'Retracting thermal radiator wings into stowage pods…'
       );
     });
 
@@ -2221,7 +2338,12 @@ class HeliosApp {
     const tag = (e.target as HTMLElement)?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
-    // Escape closes the Craft Save Code modal if open
+    // Escape closes Craft Save Code modal or Scenario Menu if open
+    const scenarioModal = document.getElementById('scenario-overlay');
+    if (e.key === 'Escape' && scenarioModal && !scenarioModal.classList.contains('hidden')) {
+      scenarioModal.classList.add('hidden');
+      return;
+    }
     const saveModal = document.getElementById('save-code-overlay');
     if (e.key === 'Escape' && saveModal && !saveModal.classList.contains('hidden')) {
       saveModal.classList.add('hidden');
@@ -2265,9 +2387,9 @@ class HeliosApp {
   private initPlanetLabelsDOM(): void {
     const layer = document.getElementById('planet-labels-layer')!;
     layer.innerHTML = '';
-    for (const bid of ['sun', 'earth', 'moon', 'mars', 'jupiter'] as BodyId[]) {
+    for (const bid of ['sun', 'earth', 'moon', 'mars', 'jupiter', 'ship'] as const) {
       const wrap = document.createElement('div');
-      wrap.className = 'planet-label hidden';
+      wrap.className = bid === 'ship' ? 'planet-label ship-marker hidden' : 'planet-label hidden';
       wrap.innerHTML = `
         <span class="planet-label-dot"></span>
         <span class="planet-label-tag">
@@ -2286,7 +2408,9 @@ class HeliosApp {
   }
 
   private renderPlanetLabels(labels: CelestialScreenLabel[]): void {
+    const seen = new Set<BodyId | 'ship'>();
     for (const l of labels) {
+      seen.add(l.id);
       const els = this.planetLabelEls.get(l.id);
       if (!els) continue;
       if (!l.visible) {
@@ -2295,11 +2419,15 @@ class HeliosApp {
       }
       els.wrap.classList.remove('hidden');
       els.wrap.classList.toggle('tiny-dot', l.isTinyDot);
-      els.wrap.style.transform = `translate(${l.x.toFixed(1)}px, ${l.y.toFixed(1)}px) translate(-4px, -50%)`;
+      const dotHalf = l.id === 'ship' ? 4.5 : 4;
+      els.wrap.style.transform = `translate(${l.x.toFixed(1)}px, ${l.y.toFixed(1)}px) translate(-${dotHalf}px, -50%)`;
       els.dot.style.color = l.colorHex;
       els.nameEl.style.color = l.colorHex;
       els.nameEl.textContent = l.name.toUpperCase();
       els.distEl.textContent = l.distText;
+    }
+    for (const [id, els] of this.planetLabelEls.entries()) {
+      if (!seen.has(id)) els.wrap.classList.add('hidden');
     }
   }
 

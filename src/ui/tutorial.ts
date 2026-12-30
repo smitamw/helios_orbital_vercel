@@ -532,7 +532,7 @@ export class TutorialController {
           mode: 'flight',
           title: 'Mission Complete — Explore Deep Space!',
           bodyHtml:
-            'Click any of the <strong>7 KSP-style SAS icons</strong> left of the Navball (Hold, Prograde, Retrograde, Normal, Anti-Normal, Radial Out, Radial In), or toggle SAS On/Off with <kbd>T</kbd> for free Newtonian <kbd>WASD</kbd>/<kbd>QE</kbd> rotation. Speed up time with <kbd>,</kbd>/<kbd>.</kbd>, press <kbd>M</kbd> for <strong>Solar Map View</strong>, or jump to the <strong>Moon</strong> and <strong>Mars</strong> via <strong>Quick Orbit</strong> presets!',
+            'Click any of the <strong>7 KSP-style SAS icons</strong> left of the Navball (Hold, Prograde, Retrograde, Normal, Anti-Normal, Radial Out, Radial In), or toggle SAS On/Off with <kbd>T</kbd> for free Newtonian <kbd>WASD</kbd>/<kbd>QE</kbd> rotation. Speed up time with <kbd>,</kbd>/<kbd>.</kbd>, press <kbd>M</kbd> for <strong>Solar Map View</strong>, or open the <strong>Scenario Menu</strong> to jump to orbits or drop onto any planet!',
           objectiveText: 'You can replay this tutorial anytime from the VAB lower-left menu.',
           completeText: 'Ready for free flight! Replay anytime from the VAB Tutorial button.',
           autoAdvance: false,

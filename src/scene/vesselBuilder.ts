@@ -13,9 +13,12 @@ import {
 import {
   buildPartUnitMesh,
   BuiltPartHandles,
+  EngineGimbalRig,
   LandingLegRig,
   ParachuteRig,
+  RadiatorRig,
   RcsBlockRig,
+  SolarPanelRig,
 } from './partMeshes';
 import { createPartReentryMaterial, PartReentryUniforms } from './shaders';
 import { kelvinToEmissiveColor } from './textures';
@@ -60,9 +63,12 @@ export interface FlightPartHandle {
   anchorGroup: THREE.Group;
   unitGroup: THREE.Group;
   solarPivot?: THREE.Object3D;
+  solarRig?: SolarPanelRig;
+  radiatorRig?: RadiatorRig;
   landingLegRig?: LandingLegRig;
   parachuteRig?: ParachuteRig;
   rcsRig?: RcsBlockRig;
+  engineGimbalRig?: EngineGimbalRig;
   plumes: BuiltPartHandles['plumeGroups'];
   radiatorMaterials: THREE.MeshStandardMaterial[];
   tpsMaterials: THREE.MeshStandardMaterial[];
@@ -70,7 +76,8 @@ export interface FlightPartHandle {
   reactionWheelTorqueNm: [number, number, number];
   aeroLiftCoeff: number;
   panelFaceNormalLocal: THREE.Vector3;
-  reentryGroup: THREE.Group | null;
+  /** Hierarchy-attached reentry plasma clone meshes that automatically follow landing-leg, solar, radiator & gimbal motion! */
+  reentryMeshes: THREE.Mesh[];
   reentryUniforms: PartReentryUniforms | null;
   occluderMeshes: THREE.Mesh[];
   localCenter: THREE.Vector3;
@@ -106,9 +113,12 @@ export interface AssembledVessel {
   tpsMaterials: THREE.MeshStandardMaterial[];
   plumes: BuiltPartHandles['plumeGroups'];
   solarPivots: THREE.Object3D[];
+  solarRigs: SolarPanelRig[];
+  radiatorRigs: RadiatorRig[];
   landingLegs: LandingLegRig[];
   parachutes: ParachuteRig[];
   rcsBlocks: RcsBlockRig[];
+  engineGimbals: EngineGimbalRig[];
   layoutMap: Map<string, PartLayoutTransform>;
   partFrames: Map<string, PartFrameInfo>;
   transformBindings: Map<string, PartTransformBinding>;
@@ -140,34 +150,40 @@ export function computeHalfExtentAlongLocalY(
   return halfH * c + radius * s;
 }
 
-function createReentryShellForPart(
-  sourceGroup: THREE.Group,
-  plumeRoots: Set<THREE.Object3D>
-): { group: THREE.Group; uniforms: PartReentryUniforms } {
+/**
+ * Attaches live hierarchy-following procedural reentry plasma clones directly onto every solid
+ * sub-mesh of a part. Because each plasma clone is parented to its source mesh at identity transform,
+ * articulated parts (open/closed landing legs, retracting solar panels & radiators, gimbaling bells)
+ * automatically carry their exact procedural plasma envelope into every live pose!
+ */
+function attachLiveReentryShell(
+  sourceGroup: THREE.Object3D,
+  excludeRoots: Set<THREE.Object3D>
+): { meshes: THREE.Mesh[]; uniforms: PartReentryUniforms } {
   const { material, uniforms } = createPartReentryMaterial();
-  const shellGroup = new THREE.Group();
-  shellGroup.visible = false;
+  const srcMeshes: THREE.Mesh[] = [];
 
-  sourceGroup.updateMatrixWorld(true);
-  const invRoot = sourceGroup.matrixWorld.clone().invert();
-
-  const walk = (node: THREE.Object3D) => {
-    if (plumeRoots.has(node)) return;
+  const collect = (node: THREE.Object3D) => {
+    if (excludeRoots.has(node) || node.userData.isReentryShell) return;
     if ((node as THREE.Mesh).isMesh) {
       const m = node as THREE.Mesh;
-      if (m.geometry) {
-        const cloneMesh = new THREE.Mesh(m.geometry, material);
-        const relMat = invRoot.clone().multiply(m.matrixWorld);
-        relMat.decompose(cloneMesh.position, cloneMesh.quaternion, cloneMesh.scale);
-        cloneMesh.frustumCulled = false;
-        shellGroup.add(cloneMesh);
-      }
+      if (m.geometry) srcMeshes.push(m);
     }
-    for (const c of node.children) walk(c);
+    for (const c of node.children) collect(c);
   };
-  walk(sourceGroup);
+  collect(sourceGroup);
 
-  return { group: shellGroup, uniforms };
+  const plasmaMeshes: THREE.Mesh[] = [];
+  for (const m of srcMeshes) {
+    const cloneMesh = new THREE.Mesh(m.geometry, material);
+    cloneMesh.visible = false;
+    cloneMesh.frustumCulled = false;
+    cloneMesh.userData.isReentryShell = true;
+    m.add(cloneMesh);
+    plasmaMeshes.push(cloneMesh);
+  }
+
+  return { meshes: plasmaMeshes, uniforms };
 }
 
 function estimatePartAeroSpec(
@@ -288,9 +304,12 @@ export function buildVesselObject(
   const tpsMaterials: THREE.MeshStandardMaterial[] = [];
   const plumes: BuiltPartHandles['plumeGroups'] = [];
   const solarPivots: THREE.Object3D[] = [];
+  const solarRigs: SolarPanelRig[] = [];
+  const radiatorRigs: RadiatorRig[] = [];
   const landingLegs: LandingLegRig[] = [];
   const parachutes: ParachuteRig[] = [];
   const rcsBlocks: RcsBlockRig[] = [];
+  const engineGimbals: EngineGimbalRig[] = [];
   const stackHitMeshes: THREE.Object3D[] = [];
   const allPartMeshes: THREE.Object3D[] = [];
   const transformBindings = new Map<string, PartTransformBinding>();
@@ -315,13 +334,12 @@ export function buildVesselObject(
     xformGroup.add(built.group);
     anchorGroup.add(xformGroup);
 
-    let reentryGroup: THREE.Group | null = null;
+    let reentryMeshes: THREE.Mesh[] = [];
     let reentryUniforms: PartReentryUniforms | null = null;
     if (enableReentry) {
       const plumeRoots = new Set<THREE.Object3D>(built.plumeGroups.map((p) => p.group));
-      const shell = createReentryShellForPart(built.group, plumeRoots);
-      xformGroup.add(shell.group);
-      reentryGroup = shell.group;
+      const shell = attachLiveReentryShell(built.group, plumeRoots);
+      reentryMeshes = shell.meshes;
       reentryUniforms = shell.uniforms;
     }
 
@@ -354,11 +372,15 @@ export function buildVesselObject(
     tpsMaterials.push(...built.tpsMaterials);
     plumes.push(...built.plumeGroups);
     solarPivots.push(...built.solarPivots);
+    solarRigs.push(...built.solarRigs);
+    radiatorRigs.push(...built.radiatorRigs);
     landingLegs.push(...built.landingLegs);
     rcsBlocks.push(...built.rcsBlocks);
+    engineGimbals.push(...built.engineGimbals);
 
     const unitOccluderMeshes: THREE.Mesh[] = [];
     built.group.traverse((child) => {
+      if (child.userData.isReentryShell) return;
       if ((child as THREE.Mesh).isMesh) {
         const m = child as THREE.Mesh;
         stackHitMeshes.push(m);
@@ -381,6 +403,7 @@ export function buildVesselObject(
       anchorGroup,
       unitGroup: xformGroup,
       rcsRig: built.rcsBlocks[0],
+      engineGimbalRig: built.engineGimbals[0],
       plumes: built.plumeGroups,
       radiatorMaterials: built.radiatorMaterials,
       tpsMaterials: built.tpsMaterials,
@@ -394,7 +417,7 @@ export function buildVesselObject(
         : [0, 0, 0],
       aeroLiftCoeff: 0.32,
       panelFaceNormalLocal: new THREE.Vector3(0, 0, 1),
-      reentryGroup,
+      reentryMeshes,
       reentryUniforms,
       occluderMeshes: unitOccluderMeshes,
       localCenter: worldPos.clone(),
@@ -497,13 +520,12 @@ export function buildVesselObject(
       xformGroup.add(built.group);
       anchorGroup.add(xformGroup);
 
-      let reentryGroup: THREE.Group | null = null;
+      let reentryMeshes: THREE.Mesh[] = [];
       let reentryUniforms: PartReentryUniforms | null = null;
       if (enableReentry) {
         const plumeRoots = new Set<THREE.Object3D>(built.plumeGroups.map((p) => p.group));
-        const shell = createReentryShellForPart(built.group, plumeRoots);
-        xformGroup.add(shell.group);
-        reentryGroup = shell.group;
+        const shell = attachLiveReentryShell(built.group, plumeRoots);
+        reentryMeshes = shell.meshes;
         reentryUniforms = shell.uniforms;
       }
 
@@ -538,11 +560,15 @@ export function buildVesselObject(
       tpsMaterials.push(...built.tpsMaterials);
       plumes.push(...built.plumeGroups);
       solarPivots.push(...built.solarPivots);
+      solarRigs.push(...built.solarRigs);
+      radiatorRigs.push(...built.radiatorRigs);
       landingLegs.push(...built.landingLegs);
       rcsBlocks.push(...built.rcsBlocks);
+      engineGimbals.push(...built.engineGimbals);
 
       const unitOccluderMeshes: THREE.Mesh[] = [];
       built.group.traverse((child) => {
+        if (child.userData.isReentryShell) return;
         if ((child as THREE.Mesh).isMesh) {
           const m = child as THREE.Mesh;
           stackHitMeshes.push(m);
@@ -565,6 +591,7 @@ export function buildVesselObject(
         anchorGroup,
         unitGroup: xformGroup,
         rcsRig: built.rcsBlocks[0],
+        engineGimbalRig: built.engineGimbals[0],
         plumes: built.plumeGroups,
         radiatorMaterials: built.radiatorMaterials,
         tpsMaterials: built.tpsMaterials,
@@ -578,7 +605,7 @@ export function buildVesselObject(
           : [0, 0, 0],
         aeroLiftCoeff: 0.32,
         panelFaceNormalLocal: new THREE.Vector3(0, 0, 1),
-        reentryGroup,
+        reentryMeshes,
         reentryUniforms,
         occluderMeshes: unitOccluderMeshes,
         localCenter: partWorldPos.clone(),
@@ -707,7 +734,7 @@ export function buildVesselObject(
       anchorGroup.add(xformGroup);
 
       const unitSolarPivot = built.solarPivots[0];
-      let reentryGroup: THREE.Group | null = null;
+      let reentryMeshes: THREE.Mesh[] = [];
       let reentryUniforms: PartReentryUniforms | null = null;
       if (enableReentry) {
         const excludeRoots = new Set<THREE.Object3D>([
@@ -715,17 +742,9 @@ export function buildVesselObject(
           ...built.parachutes.map((c) => c.canopyPivot),
           ...built.rcsBlocks.flatMap((b) => b.nozzles.map((n) => n.plumeGroup)),
         ]);
-        if (unitSolarPivot && unitSolarPivot instanceof THREE.Group) {
-          const shell = createReentryShellForPart(unitSolarPivot, excludeRoots);
-          unitSolarPivot.add(shell.group);
-          reentryGroup = shell.group;
-          reentryUniforms = shell.uniforms;
-        } else {
-          const shell = createReentryShellForPart(built.group, excludeRoots);
-          xformGroup.add(shell.group);
-          reentryGroup = shell.group;
-          reentryUniforms = shell.uniforms;
-        }
+        const shell = attachLiveReentryShell(built.group, excludeRoots);
+        reentryMeshes = shell.meshes;
+        reentryUniforms = shell.uniforms;
       }
 
       tagTree(anchorGroup, inst.uid, false);
@@ -736,9 +755,12 @@ export function buildVesselObject(
       tpsMaterials.push(...built.tpsMaterials);
       plumes.push(...built.plumeGroups);
       solarPivots.push(...built.solarPivots);
+      solarRigs.push(...built.solarRigs);
+      radiatorRigs.push(...built.radiatorRigs);
       landingLegs.push(...built.landingLegs);
       parachutes.push(...built.parachutes);
       rcsBlocks.push(...built.rcsBlocks);
+      engineGimbals.push(...built.engineGimbals);
 
       const nonSolidRoots = new Set<THREE.Object3D>([
         ...built.plumeGroups.map((p) => p.group),
@@ -746,7 +768,7 @@ export function buildVesselObject(
       ]);
       const unitOccluderMeshes: THREE.Mesh[] = [];
       const collectSolidMeshes = (node: THREE.Object3D) => {
-        if (nonSolidRoots.has(node)) return;
+        if (nonSolidRoots.has(node) || node.userData.isReentryShell) return;
         if ((node as THREE.Mesh).isMesh) {
           const m = node as THREE.Mesh;
           allPartMeshes.push(m);
@@ -795,9 +817,12 @@ export function buildVesselObject(
         anchorGroup,
         unitGroup: xformGroup,
         solarPivot: unitSolarPivot,
+        solarRig: built.solarRigs[0],
+        radiatorRig: built.radiatorRigs[0],
         landingLegRig: unitLegRig,
         parachuteRig: unitChuteRig,
         rcsRig: built.rcsBlocks[0],
+        engineGimbalRig: built.engineGimbals[0],
         plumes: built.plumeGroups,
         radiatorMaterials: built.radiatorMaterials,
         tpsMaterials: built.tpsMaterials,
@@ -811,7 +836,7 @@ export function buildVesselObject(
           : [0, 0, 0],
         aeroLiftCoeff: def.aeroWing?.liftCoeff ?? (aeroSpec.isWingPanel ? 1.18 : 0.32),
         panelFaceNormalLocal: isSolar ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(0, 0, 1),
-        reentryGroup,
+        reentryMeshes,
         reentryUniforms,
         occluderMeshes: unitOccluderMeshes,
         localCenter: localWingPos,
@@ -1201,9 +1226,12 @@ export function buildVesselObject(
     tpsMaterials,
     plumes,
     solarPivots,
+    solarRigs,
+    radiatorRigs,
     landingLegs,
     parachutes,
     rcsBlocks,
+    engineGimbals,
     layoutMap,
     partFrames,
     transformBindings,

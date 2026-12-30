@@ -69,6 +69,8 @@ export interface EngineSpec {
   /** Plume visual color hex */
   plumeColor: number;
   plumeCoreColor: number;
+  /** Optional thrust-vectoring nozzle gimbal range in degrees (e.g., 15° on Raptor-V) */
+  gimbalDeg?: number;
   engineClass: 'chemical' | 'solid-ntr' | 'gas-ntr' | 'vasimr' | 'ion';
 }
 

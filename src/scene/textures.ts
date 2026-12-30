@@ -36,7 +36,7 @@ function loadPlanetMap(
   if (isColor) {
     tex.colorSpace = THREE.SRGBColorSpace;
   }
-  tex.anisotropy = 8;
+  tex.anisotropy = 16;
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.ClampToEdgeWrapping;
   return tex;
@@ -178,10 +178,10 @@ export function getProceduralTextures(): ProceduralTextures {
   tpsTiles.wrapS = tpsTiles.wrapT = THREE.RepeatWrapping;
   tpsTiles.colorSpace = THREE.SRGBColorSpace;
 
-  // 7. Authentic NASA / Solar System Scope 2K Planetary Maps (served from /textures/)
+  // 7. Ultra-High-Resolution 8K / 4K NASA & Solar System Scope Planetary Maps (served from /textures/)
   const loader = new THREE.TextureLoader();
   const planetEarth = loadPlanetMap(loader, '/textures/earth_day.jpg', true);
-  const planetEarthClouds = loadPlanetMap(loader, '/textures/earth_clouds.png', true);
+  const planetEarthClouds = loadPlanetMap(loader, '/textures/earth_clouds.jpg', false);
   const planetEarthNormal = loadPlanetMap(loader, '/textures/earth_normal.jpg', false);
   const planetEarthSpecular = loadPlanetMap(loader, '/textures/earth_specular.jpg', false);
   const planetMoon = loadPlanetMap(loader, '/textures/moon.jpg', true);
