@@ -742,7 +742,7 @@ export const PART_CATALOG: PartDefinition[] = [
     id: 'shield-aerobrake',
     name: 'HIAD Ceramic Aerobrake Heat Shield',
     shortName: 'Aerobrake Shield',
-    category: 'shielding',
+    category: 'aero',
     description:
       'Flared 8.6 m carbon-phenolic / SiC ceramic Thermal Protection System (TPS) aeroshell for high-energy Earth & Mars aerobraking passes up to 3,150 K.',
     attachMode: 'inline',
@@ -832,9 +832,9 @@ export const PART_CATALOG: PartDefinition[] = [
     id: 'struct-rcs',
     name: 'RCS Attitude Thruster Block',
     shortName: 'RCS Block',
-    category: 'shielding',
+    category: 'control',
     description:
-      '5-way radial attitude control thruster cluster (90 kN per nozzle). Torque scales directly with lever arm from Center of Mass — mount near nose & tail for peak pitch/yaw authority!',
+      '5-way radial attitude control thruster cluster (90 kN per nozzle; drains onboard propellant). Torque scales directly with lever arm from Center of Mass — mount near nose & tail for peak pitch/yaw authority!',
     attachMode: 'radial',
     radialOrientation: 'outward',
     diameter: 0.7,
@@ -847,7 +847,7 @@ export const PART_CATALOG: PartDefinition[] = [
     id: 'struct-landing-leg',
     name: 'LT-9 Heavy Telescoping Landing Leg',
     shortName: 'Landing Leg',
-    category: 'shielding',
+    category: 'landing',
     description:
       'Deployable hydraulic oleo-pneumatic landing gear (toggle with G). Extends 5.6 m down and 3.4 m outward to absorb up to 14 m/s planetary touchdown impacts.',
     attachMode: 'radial',
@@ -867,7 +867,7 @@ export const PART_CATALOG: PartDefinition[] = [
     id: 'struct-parachute',
     name: 'Mk-16R Radial Aerobraking Parachute',
     shortName: 'Radial Parachute',
-    category: 'shielding',
+    category: 'landing',
     description:
       'Radially mounted Kevlar-ripstop drogue & main landing parachute (arm/deploy with P). Semi-deploys in upper atmosphere and fully inflates below 2.8 km AGL for safe Earth & Mars touchdowns.',
     attachMode: 'radial',
@@ -889,7 +889,7 @@ export const PART_CATALOG: PartDefinition[] = [
     id: 'aero-wing-delta',
     name: 'Buran-X Carbon-Carbon Delta Wing',
     shortName: 'Delta Aero Wing',
-    category: 'shielding',
+    category: 'aero',
     description:
       'Massive swept hypersonic lifting delta wing with SiC carbon-carbon leading edge & ceramic TPS belly (2,650 K). Generates high aerodynamic lift, crossrange control, and braking drag during planetary entry.',
     attachMode: 'radial',
@@ -909,7 +909,7 @@ export const PART_CATALOG: PartDefinition[] = [
     id: 'aero-wing-fin',
     name: 'Ares-L Lifting Aerobrake Fin',
     shortName: 'Aerobrake Fin',
-    category: 'shielding',
+    category: 'aero',
     description:
       'Large swept ceramic-armored aerodynamic stabilizer & lifting fin (2,550 K). Provides powerful pitch/yaw restoring stability and glide authority in Earth & Mars atmospheres.',
     attachMode: 'radial',

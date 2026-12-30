@@ -1708,10 +1708,15 @@ class HeliosApp {
       .join('');
 
     // Bottom deck sync (e.g. if keyboard changed throttle/warp/SAS!)
+    const inputsLocked = t.destroyed || !t.hasCrewControl || t.controlsLockedByWarp;
     const thrSlider = document.getElementById('flt-throttle-slider') as HTMLInputElement;
-    if (document.activeElement !== thrSlider) {
+    thrSlider.disabled = inputsLocked;
+    if (document.activeElement !== thrSlider || inputsLocked) {
       thrSlider.value = String(Math.round(t.throttle * 100));
     }
+    (document.getElementById('btn-thr-zero') as HTMLButtonElement).disabled = inputsLocked;
+    (document.getElementById('btn-thr-full') as HTMLButtonElement).disabled = inputsLocked;
+    document.querySelector('.throttle-block')?.classList.toggle('controls-locked', inputsLocked);
     document.getElementById('flt-throttle-val')!.textContent = `${Math.round(t.throttle * 100)}%`;
     document.getElementById('flt-thrust-now')!.textContent = fmtThrust(t.actualThrustKN);
     document.getElementById('flt-warp-val')!.textContent =
@@ -1721,11 +1726,27 @@ class HeliosApp {
     const sasPanel = document.getElementById('sas-nav-panel')!;
     sasPanel.classList.toggle('sas-on', t.sasEnabled);
     sasPanel.classList.toggle('sas-off', !t.sasEnabled);
-    document.getElementById('btn-sas-toggle')!.classList.toggle('active', t.sasEnabled);
+    sasPanel.classList.toggle('controls-locked', inputsLocked);
+    const sasToggleBtn = document.getElementById('btn-sas-toggle') as HTMLButtonElement;
+    sasToggleBtn.classList.toggle('active', t.sasEnabled);
+    sasToggleBtn.disabled = inputsLocked;
 
     document.querySelectorAll('.sas-icon-btn').forEach((b) => {
-      b.classList.toggle('active', t.sasEnabled && (b as HTMLElement).dataset.sas === t.sasMode);
+      const btn = b as HTMLButtonElement;
+      btn.disabled = inputsLocked;
+      btn.classList.toggle('active', t.sasEnabled && btn.dataset.sas === t.sasMode);
     });
+    document.querySelectorAll('.eng-toggle-btn').forEach((b) => {
+      (b as HTMLButtonElement).disabled = inputsLocked;
+    });
+    const reactorChk = document.getElementById('chk-reactor-active') as HTMLInputElement;
+    reactorChk.checked = t.reactorOnline;
+    reactorChk.disabled = inputsLocked;
+    const vasimrSlider = document.getElementById('flt-vasimr-slider') as HTMLInputElement;
+    vasimrSlider.disabled = inputsLocked;
+    if (document.activeElement !== vasimrSlider || inputsLocked) {
+      vasimrSlider.value = String(t.vasimrMode);
+    }
     document.querySelectorAll('.warp-btn').forEach((b) => {
       b.classList.toggle('active', Number((b as HTMLElement).dataset.warp) === t.timeWarp);
     });
@@ -1744,15 +1765,17 @@ class HeliosApp {
       b.classList.toggle('active', (b as HTMLElement).dataset.cam === t.cameraMode);
     });
 
-    const gearBtn = document.getElementById('btn-flt-gear')!;
+    const gearBtn = document.getElementById('btn-flt-gear') as HTMLButtonElement;
     gearBtn.classList.toggle('hidden', !t.hasLandingLegs);
+    gearBtn.disabled = inputsLocked;
     if (t.hasLandingLegs) {
       gearBtn.classList.toggle('active', t.gearDeployed);
       gearBtn.textContent = t.gearDeployed ? 'Gear: Deployed (G)' : 'Gear: Stowed (G)';
     }
 
-    const chutesBtn = document.getElementById('btn-flt-chutes')!;
+    const chutesBtn = document.getElementById('btn-flt-chutes') as HTMLButtonElement;
     chutesBtn.classList.toggle('hidden', !t.hasParachutes);
+    chutesBtn.disabled = inputsLocked;
     if (t.hasParachutes) {
       const activeChute =
         t.chutesArmed ||
@@ -1766,8 +1789,9 @@ class HeliosApp {
     aeroBtn.classList.toggle('active', t.aeroOverlayEnabled);
     aeroBtn.textContent = t.aeroOverlayEnabled ? 'Aero Forces: ON (/)' : 'Aero Forces (/)';
 
-    const featherBtn = document.getElementById('btn-flt-solar-feather')!;
+    const featherBtn = document.getElementById('btn-flt-solar-feather') as HTMLButtonElement;
     featherBtn.classList.toggle('hidden', !t.hasSolarPanels);
+    featherBtn.disabled = inputsLocked;
     if (t.hasSolarPanels) {
       featherBtn.classList.toggle('active', t.solarFeatherMode);
       featherBtn.textContent = t.solarFeatherMode

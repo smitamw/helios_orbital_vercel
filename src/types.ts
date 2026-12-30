@@ -4,6 +4,9 @@ export type PartCategory =
   | 'tanks'
   | 'power'
   | 'thermal'
+  | 'control'
+  | 'aero'
+  | 'landing'
   | 'shielding';
 
 export type AttachMode = 'inline' | 'radial' | 'both';

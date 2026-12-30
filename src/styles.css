@@ -2099,6 +2099,18 @@ input[type='range']::-webkit-slider-thumb {
   bottom: auto;
 }
 
+.controls-locked {
+  opacity: 0.52;
+}
+
+.flight-bottom button:disabled,
+.flight-panel button:disabled,
+.flight-bottom input:disabled,
+.flight-panel input:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 /* Toasts */
 #toast-container {
   position: fixed;

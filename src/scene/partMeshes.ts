@@ -1911,6 +1911,8 @@ export function buildPartUnitMesh(
       throatFlashGeo.translate(0, 0.04, 0);
 
       const rcsPlumeVert = /* glsl */ `
+        #include <common>
+        #include <logdepthbuf_pars_vertex>
         varying vec2 vUv;
         varying vec3 vNormView;
         varying vec3 vViewPos;
@@ -1920,11 +1922,13 @@ export function buildPartUnitMesh(
           vViewPos = -mvPos.xyz;
           vNormView = normalize(normalMatrix * normal);
           gl_Position = projectionMatrix * mvPos;
+          #include <logdepthbuf_vertex>
         }
       `;
 
       const rcsOuterFrag = /* glsl */ `
         precision highp float;
+        #include <logdepthbuf_pars_fragment>
         uniform float uIntensity;
         uniform float uTime;
         varying vec2 vUv;
@@ -1939,12 +1943,15 @@ export function buildPartUnitMesh(
           float hot = exp(-y * 5.0);
           vec3 col = mix(vec3(0.58, 0.9, 1.0), vec3(1.0, 1.0, 1.0), hot);
           float alpha = clamp(axial * edge * streak * uIntensity * 0.88, 0.0, 1.0);
-          gl_FragColor = vec4(col * (1.1 + 0.7 * hot), alpha);
+          if (alpha < 0.004) discard;
+          gl_FragColor = vec4(col * (1.2 + 0.7 * hot), alpha);
+          #include <logdepthbuf_fragment>
         }
       `;
 
       const rcsCoreFrag = /* glsl */ `
         precision highp float;
+        #include <logdepthbuf_pars_fragment>
         uniform float uIntensity;
         uniform float uTime;
         varying vec2 vUv;
@@ -1956,19 +1963,24 @@ export function buildPartUnitMesh(
           float flicker = 0.92 + 0.08 * sin(uTime * 48.0 - y * 18.0);
           vec3 col = mix(vec3(0.75, 0.96, 1.0), vec3(1.0, 1.0, 1.0), exp(-y * 3.0));
           float alpha = clamp(axial * flicker * uIntensity * 0.96, 0.0, 1.0);
-          gl_FragColor = vec4(col * 1.65, alpha);
+          if (alpha < 0.004) discard;
+          gl_FragColor = vec4(col * 1.8, alpha);
+          #include <logdepthbuf_fragment>
         }
       `;
 
       const rcsFlashFrag = /* glsl */ `
         precision highp float;
+        #include <logdepthbuf_pars_fragment>
         uniform float uIntensity;
         varying vec3 vNormView;
         varying vec3 vViewPos;
         void main() {
           float ndv = abs(dot(normalize(vNormView), normalize(vViewPos)));
           float alpha = clamp(pow(ndv, 1.1) * uIntensity * 0.9, 0.0, 1.0);
-          gl_FragColor = vec4(vec3(0.92, 0.98, 1.0) * 1.8, alpha);
+          if (alpha < 0.004) discard;
+          gl_FragColor = vec4(vec3(0.92, 0.98, 1.0) * 1.85, alpha);
+          #include <logdepthbuf_fragment>
         }
       `;
 

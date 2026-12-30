@@ -70,6 +70,7 @@ import {
 } from './vesselBuilder';
 
 const G0 = 9.80665;
+const RCS_ISP_SEC = 280;
 const STEFAN_BOLTZMANN = 5.670374419e-8;
 
 export interface DestructionReport {
@@ -183,6 +184,10 @@ export interface FlightTelemetry {
 
   sasMode: SasMode;
   sasEnabled: boolean;
+  hasCrewControl: boolean;
+  controlsLockedByWarp: boolean;
+  hasIntactRcs: boolean;
+  rcsOutOfFuel: boolean;
   cameraMode: FlightCameraMode;
   effectiveCameraMode: 'free' | 'orbital' | 'locked';
   mapView: boolean;
@@ -819,6 +824,38 @@ export class FlightSceneController {
     return { intact, total };
   }
 
+  private hasIntactCrew(): boolean {
+    if (this.vessel) return this.getCrewModuleCounts().intact > 0;
+    return (this.baseAnalysis?.crewCapacity ?? 0) > 0;
+  }
+
+  private isInputAllowed(): boolean {
+    return !this.destroyed && this.hasIntactCrew() && this.timeWarp <= 10;
+  }
+
+  private getTotalPropellantKg(): number {
+    return (
+      this.propCurrent.lh2 +
+      this.propCurrent.methalox +
+      this.propCurrent.argon +
+      this.propCurrent.xenon
+    );
+  }
+
+  private consumeRcsPropellantKg(massKg: number): number {
+    if (massKg <= 0) return 1;
+    let remaining = massKg;
+    for (const p of ['methalox', 'lh2', 'argon', 'xenon'] as PropellantType[]) {
+      const avail = this.propCurrent[p];
+      if (avail <= 0) continue;
+      const take = Math.min(avail, remaining);
+      this.propCurrent[p] = Math.max(0, avail - take);
+      remaining -= take;
+      if (remaining <= 1e-6) break;
+    }
+    return Math.max(0, Math.min(1, (massKg - remaining) / massKg));
+  }
+
   private spawnLocalPartBlast(worldOrigin: THREE.Vector3, radiusM: number, cause: DestructionReport['cause']): void {
     const r = Math.max(1.2, Math.min(5.0, radiusM));
     const mesh = new THREE.Mesh(
@@ -1437,7 +1474,7 @@ export class FlightSceneController {
   }
 
   setThrottle(val: number): void {
-    if (this.destroyed) return;
+    if (!this.isInputAllowed()) return;
     this.throttle = Math.max(0, Math.min(1, val));
   }
 
@@ -1447,6 +1484,7 @@ export class FlightSceneController {
   }
 
   setSasMode(mode: SasMode): void {
+    if (!this.isInputAllowed()) return;
     this.sasMode = mode;
     this.sasEnabled = true;
     if (mode === 'stability') {
@@ -1456,6 +1494,7 @@ export class FlightSceneController {
   }
 
   toggleSas(): boolean {
+    if (!this.isInputAllowed()) return this.sasEnabled;
     this.sasEnabled = !this.sasEnabled;
     if (this.sasEnabled) {
       this.sasMode = 'stability';
@@ -1593,16 +1632,18 @@ export class FlightSceneController {
   }
 
   setReactorOnline(online: boolean): void {
+    if (!this.isInputAllowed()) return;
     this.reactorOnline = online;
   }
 
   setVasimrMode(mode: number): void {
+    if (!this.isInputAllowed()) return;
     this.vasimrMode = Math.max(0, Math.min(1, mode));
   }
 
   toggleSolarFeatherMode(): boolean {
     if (
-      this.destroyed ||
+      !this.isInputAllowed() ||
       !this.vessel ||
       !this.vessel.flightParts.some((p) => !p.detached && Boolean(p.solarPivot))
     ) {
@@ -1614,7 +1655,7 @@ export class FlightSceneController {
 
   toggleLandingGear(): boolean {
     if (
-      this.destroyed ||
+      !this.isInputAllowed() ||
       !this.vessel ||
       !this.vessel.flightParts.some((p) => !p.detached && Boolean(p.landingLegRig))
     ) {
@@ -1662,7 +1703,7 @@ export class FlightSceneController {
   }
 
   toggleParachutes(): string {
-    if (!this.vessel || this.destroyed) return 'Stowed';
+    if (!this.vessel || !this.isInputAllowed()) return this.getParachuteStatusLabel();
     const chutes = this.vessel.flightParts.filter((p) => !p.detached && Boolean(p.parachuteRig));
     if (chutes.length === 0) return 'None';
 
@@ -1694,6 +1735,7 @@ export class FlightSceneController {
   }
 
   toggleEngineDef(defId: string): boolean {
+    if (!this.isInputAllowed()) return this.enabledEngineDefs.has(defId);
     if (this.enabledEngineDefs.has(defId)) {
       this.enabledEngineDefs.delete(defId);
       return false;
@@ -1815,7 +1857,7 @@ export class FlightSceneController {
       }
     }
 
-    this.sasEnabled = true;
+    this.sasEnabled = this.hasIntactCrew();
     if (isDescentPreset) {
       this.sasMode = 'radialOut';
       const upDir = vec3DToThree(vNorm(this.pos));
@@ -1924,13 +1966,15 @@ export class FlightSceneController {
     this.keys.add(k);
 
     if (this.destroyed) return;
-    if (k === 'z') this.throttle = 1;
-    if (k === 'x') this.throttle = 0;
-    if (k === 't') this.toggleSas();
+    if (this.isInputAllowed()) {
+      if (k === 'z') this.throttle = 1;
+      if (k === 'x') this.throttle = 0;
+      if (k === 't') this.toggleSas();
+      if (k === 'g') this.toggleLandingGear();
+      if (k === 'p') this.toggleParachutes();
+    }
     if (k === 'm') this.toggleMapView();
     if (k === 'v') this.cycleCameraMode();
-    if (k === 'g') this.toggleLandingGear();
-    if (k === 'p') this.toggleParachutes();
     if (e.key === '/') {
       e.preventDefault();
       this.toggleAeroOverlay();
@@ -3435,8 +3479,14 @@ export class FlightSceneController {
       this.updateDebrisFX(dtReal);
     }
 
-    if (this.keys.has('shift')) this.throttle = Math.min(1, this.throttle + dtReal * 0.55);
-    if (this.keys.has('control')) this.throttle = Math.max(0, this.throttle - dtReal * 0.55);
+    const crewControlled = this.hasIntactCrew();
+    if (!crewControlled) {
+      this.throttle = 0;
+      this.sasEnabled = false;
+    } else if (this.isInputAllowed()) {
+      if (this.keys.has('shift')) this.throttle = Math.min(1, this.throttle + dtReal * 0.55);
+      if (this.keys.has('control')) this.throttle = Math.max(0, this.throttle - dtReal * 0.55);
+    }
 
     const activeBody = CELESTIAL_BODIES[this.bodyId];
     const totalPropNow =
@@ -3526,7 +3576,7 @@ export class FlightSceneController {
 
     // 4. Attitude Control (skip while firmly landed on planetary surface so body-fixed attitude stays locked!)
     if (!this.softLanded) {
-      this.updateAttitude(dtReal, perPartAero.aeroTorqueLocalNm, wetMassKg, totalTimeSec);
+      this.updateAttitude(dtSim, dtReal, perPartAero.aeroTorqueLocalNm, wetMassKg, totalTimeSec);
     } else if (this.vessel) {
       for (const blk of this.vessel.rcsBlocks) {
         for (const nz of blk.nozzles) {
@@ -3949,6 +3999,31 @@ export class FlightSceneController {
     const remainingDeltaV = this.computeRemainingDeltaV(liveFinalWetMassKg, liveAtmoPressureAtm);
 
     const alerts: { severity: 'warn' | 'danger'; message: string }[] = [];
+    const hasCrewControl = crewCounts.intact > 0;
+    const controlsLockedByWarp = this.timeWarp > 10;
+    const hasIntactRcs = this.vessel
+      ? this.vessel.flightParts.some((p) => !p.detached && Boolean(p.rcsRig) && p.rcsForceN > 0)
+      : false;
+    const rcsOutOfFuel = hasIntactRcs && this.getTotalPropellantKg() <= 1e-3;
+
+    if (!this.destroyed && !hasCrewControl) {
+      alerts.push({
+        severity: 'danger',
+        message: 'NO CREW MODULES ABOARD — Spacecraft is uncontrollable!',
+      });
+    }
+    if (!this.destroyed && controlsLockedByWarp) {
+      alerts.push({
+        severity: 'warn',
+        message: 'TIME WARP > 10× — Ship inputs locked (press , to slow down).',
+      });
+    }
+    if (!this.destroyed && rcsOutOfFuel) {
+      alerts.push({
+        severity: 'warn',
+        message: 'PROPELLANT DEPLETED — RCS thrusters offline (out of fuel).',
+      });
+    }
     for (const m of this.recentPartLossMessages) {
       alerts.push({ severity: 'danger', message: m.msg });
     }
@@ -4124,6 +4199,10 @@ export class FlightSceneController {
       speActive: this.speActive,
       sasMode: this.sasMode,
       sasEnabled: this.sasEnabled,
+      hasCrewControl,
+      controlsLockedByWarp,
+      hasIntactRcs,
+      rcsOutOfFuel,
       cameraMode: this.cameraMode,
       effectiveCameraMode: this.computeEffectiveCameraMode(),
       mapView: this.mapView,
@@ -4177,18 +4256,20 @@ export class FlightSceneController {
     comLocal: THREE.Vector3;
     inertia: THREE.Vector3;
     rwMaxNm: THREE.Vector3;
+    rcsPosNm: THREE.Vector3;
+    rcsNegNm: THREE.Vector3;
     nozzles: {
       tauNm: THREE.Vector3;
       forceN: number;
       plumeGroup: THREE.Group;
       plumeUniforms: { uIntensity: { value: number }; uTime: { value: number } };
     }[];
-    maxPosNm: THREE.Vector3;
-    maxNegNm: THREE.Vector3;
   } {
     const comLocal = new THREE.Vector3();
     const inertia = new THREE.Vector3();
     const rwMaxNm = new THREE.Vector3();
+    const rcsPosNm = new THREE.Vector3();
+    const rcsNegNm = new THREE.Vector3();
     const nozzles: {
       tauNm: THREE.Vector3;
       forceN: number;
@@ -4203,9 +4284,9 @@ export class FlightSceneController {
         comLocal,
         inertia: new THREE.Vector3(moi, moi * 0.25, moi),
         rwMaxNm,
+        rcsPosNm,
+        rcsNegNm,
         nozzles,
-        maxPosNm: new THREE.Vector3(),
-        maxNegNm: new THREE.Vector3(),
       };
     }
 
@@ -4253,8 +4334,6 @@ export class FlightSceneController {
     let ix = 0;
     let iy = 0;
     let iz = 0;
-    const maxPosNm = rwMaxNm.clone();
-    const maxNegNm = rwMaxNm.clone();
     const partShipQuat = new THREE.Quaternion();
     const arm = new THREE.Vector3();
     const forceShip = new THREE.Vector3();
@@ -4288,44 +4367,67 @@ export class FlightSceneController {
             plumeGroup: nz.plumeGroup,
             plumeUniforms: nz.plumeUniforms,
           });
-          if (tauNm.x > 0) maxPosNm.x += tauNm.x;
-          else maxNegNm.x += -tauNm.x;
-          if (tauNm.y > 0) maxPosNm.y += tauNm.y;
-          else maxNegNm.y += -tauNm.y;
-          if (tauNm.z > 0) maxPosNm.z += tauNm.z;
-          else maxNegNm.z += -tauNm.z;
+          if (tauNm.x > 0) rcsPosNm.x += tauNm.x;
+          else rcsNegNm.x += -tauNm.x;
+          if (tauNm.y > 0) rcsPosNm.y += tauNm.y;
+          else rcsNegNm.y += -tauNm.y;
+          if (tauNm.z > 0) rcsPosNm.z += tauNm.z;
+          else rcsNegNm.z += -tauNm.z;
         }
       }
     }
 
     inertia.set(Math.max(1.5e4, ix), Math.max(8e3, iy), Math.max(1.5e4, iz));
-    return { comLocal, inertia, rwMaxNm, nozzles, maxPosNm, maxNegNm };
+    return { comLocal, inertia, rwMaxNm, rcsPosNm, rcsNegNm, nozzles };
   }
 
   private updateAttitude(
-    dtReal: number,
+    dtSim: number,
+    _dtReal: number,
     aeroTorqueLocalNm: THREE.Vector3,
     wetMassKg: number,
     totalTimeSec: number
   ): void {
-    const manualPitch = (this.keys.has('w') ? 1 : 0) - (this.keys.has('s') ? 1 : 0);
-    const manualYaw = (this.keys.has('d') ? 1 : 0) - (this.keys.has('a') ? 1 : 0);
-    const manualRoll = (this.keys.has('e') ? 1 : 0) - (this.keys.has('q') ? 1 : 0);
-
-    // Manual pitch/yaw while locked onto an orbital SAS vector smoothly switches to Stability Hold (KSP behavior)
-    if (this.sasEnabled && this.sasMode !== 'stability' && (manualPitch !== 0 || manualYaw !== 0)) {
-      this.sasMode = 'stability';
-      this.sasHoldQuat.copy(this.shipQuat);
-    }
-
     const dyn = this.computeLiveAttitudeDynamics(wetMassKg);
     const ix = dyn.inertia.x;
     const iy = dyn.inertia.y;
     const iz = dyn.inertia.z;
 
+    const silenceRcsPlumes = () => {
+      for (let i = 0; i < dyn.nozzles.length; i++) {
+        dyn.nozzles[i].plumeGroup.visible = false;
+        dyn.nozzles[i].plumeUniforms.uIntensity.value = 0;
+      }
+    };
+
+    // Over 10× timewarp: inputs & active control torques are disabled, but the ship continues spinning at timewarp speed!
+    if (this.timeWarp > 10) {
+      silenceRcsPlumes();
+      const omegaMag = this.angularVel.length();
+      if (omegaMag > 1e-7 && Number.isFinite(omegaMag)) {
+        const axis = this.angularVel.clone().divideScalar(omegaMag);
+        const angle = (omegaMag * dtSim) % (Math.PI * 2);
+        const dq = new THREE.Quaternion().setFromAxisAngle(axis, angle);
+        this.shipQuat.multiply(dq).normalize();
+      }
+      return;
+    }
+
+    const hasCrew = this.hasIntactCrew();
+    const manualPitch = hasCrew ? (this.keys.has('w') ? 1 : 0) - (this.keys.has('s') ? 1 : 0) : 0;
+    const manualYaw = hasCrew ? (this.keys.has('d') ? 1 : 0) - (this.keys.has('a') ? 1 : 0) : 0;
+    const manualRoll = hasCrew ? (this.keys.has('e') ? 1 : 0) - (this.keys.has('q') ? 1 : 0) : 0;
+    const sasActive = hasCrew && this.sasEnabled;
+
+    // Manual pitch/yaw while locked onto an orbital SAS vector smoothly switches to Stability Hold (KSP behavior)
+    if (sasActive && this.sasMode !== 'stability' && (manualPitch !== 0 || manualYaw !== 0)) {
+      this.sasMode = 'stability';
+      this.sasHoldQuat.copy(this.shipQuat);
+    }
+
     // Precompute world target direction for directional SAS modes
     let targetDirWorld: THREE.Vector3 | null = null;
-    if (this.sasEnabled && this.sasMode !== 'stability') {
+    if (sasActive && this.sasMode !== 'stability') {
       const refVel = this.getDisplayVelocityWorld();
       const vDir = vLen(refVel) > 0.05 ? vNorm(refVel) : vNorm(this.pos);
       const rDir = vNorm(this.pos);
@@ -4356,19 +4458,23 @@ export class FlightSceneController {
       targetDirWorld = vec3DToThree(tv).normalize();
     }
 
-    // Substepped rigid-body Euler integration using ACTUAL reaction wheel + RCS thruster forces (no slerp tweening!)
-    const dtClamped = Math.min(0.05, Math.max(0.0005, dtReal));
-    const substeps = 4;
-    const h = dtClamped / substeps;
+    // Substepped rigid-body Euler integration scaled by dtSim (= dtReal * timeWarp) with NO artificial spin-rate cap!
+    const dtEff = Math.min(0.6, Math.max(0.0005, dtSim));
+    const omegaStart = this.angularVel.length();
+    const maxStep = omegaStart > 3 ? Math.max(0.0015, 0.08 / omegaStart) : 0.012;
+    const substeps = Math.max(4, Math.min(80, Math.ceil(dtEff / maxStep)));
+    const h = dtEff / substeps;
 
     const invShipQ = new THREE.Quaternion();
     const errQ = new THREE.Quaternion();
     const thetaErr = new THREE.Vector3();
     const tLocal = new THREE.Vector3();
     const uCmd = new THREE.Vector3();
+    const uRcs = new THREE.Vector3();
     const tauCtrl = new THREE.Vector3();
     const dq = new THREE.Quaternion();
     const omegaAxis = new THREE.Vector3();
+    const nozzleRawThr = new Float32Array(dyn.nozzles.length);
     const lastNozzleThrottles = new Float32Array(dyn.nozzles.length);
 
     const computePdEffort = (
@@ -4383,11 +4489,11 @@ export class FlightSceneController {
       const brakingA = errRad >= 0 ? maxNegA : maxPosA;
       if (maxPosA < 1e-6 && maxNegA < 1e-6) return 0;
 
-      // Optimal braking velocity curve prevents overshoot on heavy, low-torque craft
+      // Optimal braking velocity curve bounded purely by actual physical torque/inertia (no artificial rate cap!)
       const absErr = Math.abs(errRad);
       const brakeSpeed = Math.sqrt(1.5 * Math.max(1e-4, brakingA) * absErr);
       const linearSpeed = 2.6 * absErr;
-      const desiredOmega = Math.sign(errRad) * Math.min(1.65, linearSpeed, brakeSpeed);
+      const desiredOmega = Math.sign(errRad) * Math.min(linearSpeed, brakeSpeed);
       const cmdAlpha = (desiredOmega - omegaRadS) / 0.2;
       const availA = cmdAlpha >= 0 ? maxPosA : maxNegA;
       if (availA < 1e-6) return 0;
@@ -4395,9 +4501,32 @@ export class FlightSceneController {
     };
 
     for (let s = 0; s < substeps; s++) {
-      if (!this.sasEnabled) {
-        // SAS OFF: pure pilot torque with zero artificial damping
+      const hasRcsFuel = this.getTotalPropellantKg() > 1e-3;
+      const rcsPosX = hasRcsFuel ? dyn.rcsPosNm.x : 0;
+      const rcsPosY = hasRcsFuel ? dyn.rcsPosNm.y : 0;
+      const rcsPosZ = hasRcsFuel ? dyn.rcsPosNm.z : 0;
+      const rcsNegX = hasRcsFuel ? dyn.rcsNegNm.x : 0;
+      const rcsNegY = hasRcsFuel ? dyn.rcsNegNm.y : 0;
+      const rcsNegZ = hasRcsFuel ? dyn.rcsNegNm.z : 0;
+
+      const totalPosX = dyn.rwMaxNm.x + rcsPosX;
+      const totalPosY = dyn.rwMaxNm.y + rcsPosY;
+      const totalPosZ = dyn.rwMaxNm.z + rcsPosZ;
+      const totalNegX = dyn.rwMaxNm.x + rcsNegX;
+      const totalNegY = dyn.rwMaxNm.y + rcsNegY;
+      const totalNegZ = dyn.rwMaxNm.z + rcsNegZ;
+
+      let manualAxisX = false;
+      let manualAxisY = false;
+      let manualAxisZ = false;
+
+      if (!hasCrew) {
+        uCmd.set(0, 0, 0);
+      } else if (!sasActive) {
         uCmd.set(manualPitch, manualRoll, manualYaw);
+        manualAxisX = manualPitch !== 0;
+        manualAxisY = manualRoll !== 0;
+        manualAxisZ = manualYaw !== 0;
       } else if (this.sasMode === 'stability') {
         if (manualPitch !== 0 || manualYaw !== 0 || manualRoll !== 0) {
           this.sasHoldQuat.copy(this.shipQuat);
@@ -4413,22 +4542,21 @@ export class FlightSceneController {
           thetaErr.set(0, 0, 0);
         }
 
-        uCmd.x =
-          manualPitch !== 0
-            ? manualPitch
-            : computePdEffort(thetaErr.x, this.angularVel.x, dyn.maxPosNm.x, dyn.maxNegNm.x, ix);
-        uCmd.y =
-          manualRoll !== 0
-            ? manualRoll
-            : computePdEffort(thetaErr.y, this.angularVel.y, dyn.maxPosNm.y, dyn.maxNegNm.y, iy);
-        uCmd.z =
-          manualYaw !== 0
-            ? manualYaw
-            : computePdEffort(thetaErr.z, this.angularVel.z, dyn.maxPosNm.z, dyn.maxNegNm.z, iz);
+        manualAxisX = manualPitch !== 0;
+        manualAxisY = manualRoll !== 0;
+        manualAxisZ = manualYaw !== 0;
+        uCmd.x = manualAxisX
+          ? manualPitch
+          : computePdEffort(thetaErr.x, this.angularVel.x, totalPosX, totalNegX, ix);
+        uCmd.y = manualAxisY
+          ? manualRoll
+          : computePdEffort(thetaErr.y, this.angularVel.y, totalPosY, totalNegY, iy);
+        uCmd.z = manualAxisZ
+          ? manualYaw
+          : computePdEffort(thetaErr.z, this.angularVel.z, totalPosZ, totalNegZ, iz);
       } else if (targetDirWorld) {
         invShipQ.copy(this.shipQuat).invert();
         tLocal.copy(targetDirWorld).applyQuaternion(invShipQ).normalize();
-        // Shortest body-frame rotation from ship nose (+Y) to target vector tLocal: (0,1,0) × tLocal = (tLocal.z, 0, -tLocal.x)
         const cx = tLocal.z;
         const cz = -tLocal.x;
         const cMag = Math.hypot(cx, cz);
@@ -4436,30 +4564,60 @@ export class FlightSceneController {
         if (cMag > 1e-5) {
           thetaErr.set((cx / cMag) * phi, 0, (cz / cMag) * phi);
         } else if (tLocal.y < 0) {
-          // Exactly 180° opposite: cleanly initiate pitch flip
           thetaErr.set(Math.PI, 0, 0);
         } else {
           thetaErr.set(0, 0, 0);
         }
 
-        uCmd.x = computePdEffort(thetaErr.x, this.angularVel.x, dyn.maxPosNm.x, dyn.maxNegNm.x, ix);
-        // Pilot can roll freely with Q/E even while SAS holds an orbital vector!
-        uCmd.y =
-          manualRoll !== 0
-            ? manualRoll
-            : computePdEffort(0, this.angularVel.y, dyn.maxPosNm.y, dyn.maxNegNm.y, iy);
-        uCmd.z = computePdEffort(thetaErr.z, this.angularVel.z, dyn.maxPosNm.z, dyn.maxNegNm.z, iz);
+        manualAxisY = manualRoll !== 0;
+        uCmd.x = computePdEffort(thetaErr.x, this.angularVel.x, totalPosX, totalNegX, ix);
+        uCmd.y = manualAxisY
+          ? manualRoll
+          : computePdEffort(0, this.angularVel.y, totalPosY, totalNegY, iy);
+        uCmd.z = computePdEffort(thetaErr.z, this.angularVel.z, totalPosZ, totalNegZ, iz);
       }
 
-      // 1. Pure internal reaction wheel torque from intact Aegis Bridges
-      tauCtrl.set(
-        uCmd.x * dyn.rwMaxNm.x,
-        uCmd.y * dyn.rwMaxNm.y,
-        uCmd.z * dyn.rwMaxNm.z
-      );
+      // 1. Allocate control effort between propellantless Aegis Bridge reaction wheels & fuel-burning RCS thrusters
+      if (!hasCrew) {
+        tauCtrl.set(0, 0, 0);
+        uRcs.set(0, 0, 0);
+      } else {
+        const splitAxis = (
+          u: number,
+          isManual: boolean,
+          rwMax: number,
+          rcsPos: number,
+          rcsNeg: number
+        ): { rwNm: number; rcsU: number } => {
+          if (isManual) {
+            return { rwNm: u * rwMax, rcsU: hasRcsFuel ? u : 0 };
+          }
+          const avail = u >= 0 ? rwMax + rcsPos : rwMax + rcsNeg;
+          const tauDes = u * avail;
+          const rwNm = Math.max(-rwMax, Math.min(rwMax, tauDes));
+          const rem = tauDes - rwNm;
+          const rcsAvail = rem >= 0 ? rcsPos : rcsNeg;
+          const rcsU =
+            hasRcsFuel && rcsAvail > 1 ? Math.max(-1, Math.min(1, rem / rcsAvail)) : 0;
+          return { rwNm, rcsU };
+        };
 
-      // 2. Placement-dependent RCS thruster torques: sum of (r_k - CoM) × F_{k,j} for every firing nozzle!
+        const spX = splitAxis(uCmd.x, manualAxisX, dyn.rwMaxNm.x, rcsPosX, rcsNegX);
+        const spY = splitAxis(uCmd.y, manualAxisY, dyn.rwMaxNm.y, rcsPosY, rcsNegY);
+        const spZ = splitAxis(uCmd.z, manualAxisZ, dyn.rwMaxNm.z, rcsPosZ, rcsNegZ);
+        tauCtrl.set(spX.rwNm, spY.rwNm, spZ.rwNm);
+        uRcs.set(spX.rcsU, spY.rcsU, spZ.rcsU);
+      }
+
+      // 2. Placement-dependent RCS thruster torques: sum of (r_k - CoM) × F_{k,j}, draining onboard propellant!
+      let totalFuelNeededKg = 0;
+      const rcsActive = hasCrew && hasRcsFuel && uRcs.lengthSq() > 1e-6;
       for (let i = 0; i < dyn.nozzles.length; i++) {
+        if (!rcsActive) {
+          nozzleRawThr[i] = 0;
+          lastNozzleThrottles[i] = 0;
+          continue;
+        }
         const nz = dyn.nozzles[i];
         const fRef = nz.forceN * 0.25;
         const tx = nz.tauNm.x;
@@ -4468,38 +4626,63 @@ export class FlightSceneController {
         const sx = Math.abs(tx) > 1e-3 ? Math.sign(tx) * (Math.abs(tx) / (Math.abs(tx) + fRef)) : 0;
         const sy = Math.abs(ty) > 1e-3 ? Math.sign(ty) * (Math.abs(ty) / (Math.abs(ty) + fRef)) : 0;
         const sz = Math.abs(tz) > 1e-3 ? Math.sign(tz) * (Math.abs(tz) / (Math.abs(tz) + fRef)) : 0;
-        const thr = Math.max(0, Math.min(1, uCmd.x * sx + uCmd.y * sy + uCmd.z * sz));
-        lastNozzleThrottles[i] = thr;
+        const thr = Math.max(0, Math.min(1, uRcs.x * sx + uRcs.y * sy + uRcs.z * sz));
+        nozzleRawThr[i] = thr;
         if (thr > 0.004) {
-          tauCtrl.addScaledVector(nz.tauNm, thr);
+          totalFuelNeededKg += ((nz.forceN * thr) / (RCS_ISP_SEC * G0)) * h;
         }
       }
 
-      // 3. Rigid-body Euler rotational dynamics: I·ω̇ + ω × (I·ω) = τ_ctrl + τ_aero
+      const fuelFrac =
+        totalFuelNeededKg > 0 ? this.consumeRcsPropellantKg(totalFuelNeededKg) : 0;
+      for (let i = 0; i < dyn.nozzles.length; i++) {
+        const effThr = nozzleRawThr[i] * fuelFrac;
+        lastNozzleThrottles[i] = effThr;
+        if (effThr > 0.004) {
+          tauCtrl.addScaledVector(dyn.nozzles[i].tauNm, effThr);
+        }
+      }
+
+      // 3. Energy-preserving RK2 gyroscopic step + torque impulse (NO artificial spin-rate clamp!)
       const wx = this.angularVel.x;
       const wy = this.angularVel.y;
       const wz = this.angularVel.z;
-      const netTx = tauCtrl.x + aeroTorqueLocalNm.x;
-      const netTy = tauCtrl.y + aeroTorqueLocalNm.y;
-      const netTz = tauCtrl.z + aeroTorqueLocalNm.z;
+      const ke0 = ix * wx * wx + iy * wy * wy + iz * wz * wz;
 
-      const ax = (netTx + (iy - iz) * wy * wz) / ix;
-      const ay = (netTy + (iz - ix) * wz * wx) / iy;
-      const az = (netTz + (ix - iy) * wx * wy) / iz;
+      const k1x = ((iy - iz) * wy * wz) / ix;
+      const k1y = ((iz - ix) * wz * wx) / iy;
+      const k1z = ((ix - iy) * wx * wy) / iz;
+      const mx = wx + 0.5 * h * k1x;
+      const my = wy + 0.5 * h * k1y;
+      const mz = wz + 0.5 * h * k1z;
+      let gx = wx + (h * ((iy - iz) * my * mz)) / ix;
+      let gy = wy + (h * ((iz - ix) * mz * mx)) / iy;
+      let gz = wz + (h * ((ix - iy) * mx * my)) / iz;
+      const ke1 = ix * gx * gx + iy * gy * gy + iz * gz * gz;
+      if (ke0 > 1e-12 && ke1 > 1e-12) {
+        const scale = Math.sqrt(ke0 / ke1);
+        gx *= scale;
+        gy *= scale;
+        gz *= scale;
+      }
 
-      this.angularVel.x = Math.max(-8, Math.min(8, wx + ax * h));
-      this.angularVel.y = Math.max(-8, Math.min(8, wy + ay * h));
-      this.angularVel.z = Math.max(-8, Math.min(8, wz + az * h));
+      const nextWx = gx + ((tauCtrl.x + aeroTorqueLocalNm.x) / ix) * h;
+      const nextWy = gy + ((tauCtrl.y + aeroTorqueLocalNm.y) / iy) * h;
+      const nextWz = gz + ((tauCtrl.z + aeroTorqueLocalNm.z) / iz) * h;
+
+      if (Number.isFinite(nextWx) && Number.isFinite(nextWy) && Number.isFinite(nextWz)) {
+        this.angularVel.set(nextWx, nextWy, nextWz);
+      }
 
       const omegaMag = this.angularVel.length();
       if (omegaMag > 1e-7) {
         omegaAxis.copy(this.angularVel).divideScalar(omegaMag);
-        dq.setFromAxisAngle(omegaAxis, omegaMag * h);
+        dq.setFromAxisAngle(omegaAxis, (omegaMag * h) % (Math.PI * 2));
         this.shipQuat.multiply(dq).normalize();
       }
     }
 
-    // Update live 3D volumetric cold-gas RCS exhaust plumes on every active nozzle!
+    // Update live 3D volumetric cold-gas RCS exhaust plumes on every firing nozzle!
     const showPuffs = !this.mapView && !this.destroyed;
     for (let i = 0; i < dyn.nozzles.length; i++) {
       const nz = dyn.nozzles[i];

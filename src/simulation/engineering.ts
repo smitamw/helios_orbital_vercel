@@ -853,8 +853,17 @@ export function analyzeVessel(
 
   if (!hasCommand && crewCapacity === 0) {
     warnings.push({
+      severity: 'danger',
+      message:
+        'No Crew Module (Aegis Bridge or Habitat) installed — spacecraft will be uncontrollable in flight!',
+    });
+  }
+
+  if (rcsCopies.length > 0 && totalPropellantKg <= 0) {
+    warnings.push({
       severity: 'warn',
-      message: 'No Command Deck or Crew Habitat installed.',
+      message:
+        'RCS Thruster Blocks installed with no propellant tanks — RCS thrusters require onboard fuel to fire!',
     });
   }
 
